@@ -1,0 +1,82 @@
+# Bearer token shared by the controller and every agent. Generate one:
+#   kubectl -n herdr create secret generic cluster-swap-auth \
+#     --from-literal=token="$(openssl rand -hex 32)"
+# (It deliberately lacks the cluster-swap.dev/account label.)
+#
+# One replica only: the controller is the single writer for token refreshes.
+# `strategy: Recreate` keeps two from overlapping during a rollout.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cluster-swap-controller
+  namespace: herdr
+  labels:
+    app: cluster-swap-controller
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: cluster-swap-controller
+  template:
+    metadata:
+      labels:
+        app: cluster-swap-controller
+    spec:
+      serviceAccountName: cluster-swap-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: ghcr.io/tyevco/cluster-swap-rs:latest
+          command: ["/usr/local/bin/cluster-swap-controller"]
+          env:
+            - name: POD_SELECTOR
+              value: app=herdr-worker
+            - name: CLUSTER_SWAP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cluster-swap-auth
+                  key: token
+            - name: RUST_LOG
+              value: info,kube=warn
+          ports:
+            - name: http
+              containerPort: 9488
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cluster-swap-controller
+  namespace: herdr
+spec:
+  selector:
+    app: cluster-swap-controller
+  ports:
+    - name: http
+      port: 9488
+      targetPort: http
