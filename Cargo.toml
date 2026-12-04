@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/proto", "crates/controller", "crates/agent"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+
+[workspace.dependencies]
+cluster-swap-proto = { path = "crates/proto" }
+# Claude Code's credential paths, its proper-lockfile lock protocol, atomic
+# publish and the OAuth refresh, all verified against Claude Code builds there.
+cswap-core = { git = "https://github.com/tyevco/claude-swap-rs", rev = "dbb20a3356592b8baaf97784ab145b40b599d8f2" }
