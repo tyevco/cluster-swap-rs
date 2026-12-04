@@ -1,0 +1,69 @@
+# How to add cswap-agent to a worker pod (a fragment of a pod template, not
+# a complete manifest). The agent must share the home directory Claude Code
+# reads (~/.claude/.credentials.json and ~/.claude.json), run as the same
+# user, and know its pod name.
+#
+# Native sidecar (restartPolicy: Always on an init container, K8s >= 1.29):
+# it starts before the main container and the first lease is written before
+# Claude Code launches.
+spec:
+  template:
+    metadata:
+      labels:
+        app: herdr-worker            # must match the controller's POD_SELECTOR
+    spec:
+      securityContext:
+        runAsUser: 1000              # the same user as Claude Code
+        fsGroup: 1000
+      volumes:
+        - name: home
+          emptyDir: {}               # or the PVC the worker already uses for $HOME
+      initContainers:
+        - name: cswap-agent
+          image: ghcr.io/tyevco/cluster-swap-rs:latest
+          restartPolicy: Always
+          command: ["/usr/local/bin/cswap-agent", "daemon"]
+          env:
+            - name: HOME
+              value: /home/worker
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CLUSTER_SWAP_URL
+              value: http://cluster-swap-controller:9488
+            - name: CLUSTER_SWAP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cluster-swap-auth
+                  key: token
+          volumeMounts:
+            - name: home
+              mountPath: /home/worker
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+      containers:
+        - name: worker
+          # ... your Claude Code image; copy /usr/local/bin/cswap into it (or
+          # mount it) so hooks can run `cswap report-limit`.
+          env:
+            - name: HOME
+              value: /home/worker
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CLUSTER_SWAP_URL
+              value: http://cluster-swap-controller:9488
+            - name: CLUSTER_SWAP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cluster-swap-auth
+                  key: token
+          volumeMounts:
+            - name: home
+              mountPath: /home/worker

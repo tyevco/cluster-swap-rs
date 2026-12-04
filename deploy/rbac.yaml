@@ -1,0 +1,34 @@
+# Namespace-scoped: the controller reads/patches account Secrets and
+# annotates worker pods in its own namespace only.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cluster-swap-controller
+  namespace: herdr
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cluster-swap-controller
+  namespace: herdr
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cluster-swap-controller
+  namespace: herdr
+subjects:
+  - kind: ServiceAccount
+    name: cluster-swap-controller
+    namespace: herdr
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cluster-swap-controller
