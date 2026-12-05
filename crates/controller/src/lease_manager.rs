@@ -93,11 +93,6 @@ pub enum LeaseError {
     Unhealthy(String, String),
     #[error("slot {0:?} is full ({1} of {1} pods)")]
     Full(String, u32),
-    /// The slot belongs to another owner (or the pod may lease nothing).
-    /// Worded like [`Self::UnknownSlot`] so a pod learns nothing about other
-    /// owners' slots.
-    #[error("no slot named {0:?} for this pod")]
-    NotForThisPod(String),
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +105,14 @@ pub struct LeaseManager {
     pods: BTreeMap<String, Option<String>>,
     /// Lease nothing to pods without an owner.
     require_owner: bool,
+    /// Pods whose lease was taken back because they may no longer hold the
+    /// account (an owner label changed, `require_owner`, or an owner
+    /// conflict): their agent must remove the credential, not keep it.
+    withdrawn: BTreeSet<String>,
+    /// Secrets ignored because another Secret carries the same account uuid,
+    /// by Secret name. Kept so the account comes back when the winner goes,
+    /// and so a duplicate with a different owner is seen as a conflict.
+    shadowed: BTreeMap<String, Account>,
 }
 
 impl LeaseManager {
@@ -127,13 +130,44 @@ impl LeaseManager {
         self.pods.get(pod)?.as_deref()
     }
 
-    /// Whether `pod` may hold `a` at all: same owner, or both unowned and
+    /// Whether `a`'s owner is `pod`'s: same owner, or both unowned and
     /// unowned pods allowed. Never across owners.
-    fn eligible(&self, pod: &str, a: &Account) -> bool {
+    fn owner_match(&self, pod: &str, a: &Account) -> bool {
         match self.pod_owner(pod) {
             Some(owner) => a.owner.as_deref() == Some(owner),
             None => !self.require_owner && a.owner.is_none(),
         }
+    }
+
+    /// Whether `pod` may hold `a` at all: its owner's, and not claimed by a
+    /// Secret of another owner as well.
+    fn eligible(&self, pod: &str, a: &Account) -> bool {
+        self.owner_match(pod, a) && self.owner_conflict(&a.account_uuid).is_none()
+    }
+
+    /// Another Secret carries this account's uuid with a different owner:
+    /// the account's owner is ambiguous, so nobody may hold it until one of
+    /// the Secrets is removed or relabelled. Returns that Secret's name.
+    pub fn owner_conflict(&self, uuid: &str) -> Option<&str> {
+        let active = self.accounts.get(uuid)?;
+        self.shadowed
+            .values()
+            .find(|s| s.account_uuid == uuid && s.owner != active.owner)
+            .map(|s| s.secret_name.as_str())
+    }
+
+    /// Whether `pod`'s lease was taken back because it may no longer hold
+    /// that account, so its agent must remove the credential it has.
+    pub fn withdrawn(&self, pod: &str) -> bool {
+        self.withdrawn.contains(pod) && !self.leases.contains_key(pod)
+    }
+
+    /// The account named `slot` that `pod` may hold. Slot names need not be
+    /// unique across owners, so the lookup is within the pod's own.
+    fn eligible_slot(&self, pod: &str, slot: &str) -> Option<&Account> {
+        self.accounts
+            .values()
+            .find(|a| a.slot_name == slot && self.eligible(pod, a))
     }
 
     pub fn account(&self, uuid: &str) -> Option<&Account> {
@@ -205,25 +239,28 @@ impl LeaseManager {
         if owner.is_none() && self.require_owner {
             return "this pod has no owner and the controller leases only to owned pods".into();
         }
-        if !self.accounts.values().any(|a| self.eligible(pod, a)) {
+        if !self.accounts.values().any(|a| self.owner_match(pod, a)) {
             return match owner {
                 Some(o) => format!("no accounts configured for owner {o:?}"),
                 None => "no accounts configured".into(),
             };
         }
+        if !self.accounts.values().any(|a| self.eligible(pod, a)) {
+            return "this pod's accounts are held back: another Secret carries the same \
+                    accountUuid with a different owner"
+                .into();
+        }
         "every account is cooling down, full or unhealthy".into()
     }
 
     /// Add or replace an account (from its Secret). Another Secret already
-    /// carrying the same uuid wins by name order; the duplicate is ignored so
-    /// one account is never counted twice. Returns `false` when ignored.
+    /// carrying the same uuid wins by name order; the duplicate is set aside
+    /// so one account is never counted twice, and comes back if the winner
+    /// goes. Duplicates with different owners make the account unleasable
+    /// ([`Self::owner_conflict`]) whichever wins. Returns `false` when set
+    /// aside.
     pub fn upsert_account(&mut self, account: Account) -> bool {
-        if let Some(existing) = self.accounts.get(&account.account_uuid)
-            && existing.secret_name != account.secret_name
-            && existing.secret_name < account.secret_name
-        {
-            return false;
-        }
+        self.shadowed.remove(&account.secret_name);
         // A Secret renamed its slot or changed uuid: drop the old entry.
         let stale: Vec<String> = self
             .accounts
@@ -234,22 +271,77 @@ impl LeaseManager {
             .map(|a| a.account_uuid.clone())
             .collect();
         for uuid in stale {
-            self.accounts.remove(&uuid);
+            self.remove_active(&uuid);
+        }
+        if let Some(existing) = self.accounts.get(&account.account_uuid)
+            && existing.secret_name != account.secret_name
+        {
+            if existing.secret_name < account.secret_name {
+                self.shadowed.insert(account.secret_name.clone(), account);
+                return false;
+            }
+            let loser = existing.clone();
+            self.shadowed.insert(loser.secret_name.clone(), loser);
         }
         self.accounts.insert(account.account_uuid.clone(), account);
         true
     }
 
+    /// Drop the active account `uuid` and promote the first Secret set aside
+    /// for the same uuid, if any. Its credential is carried over only from
+    /// the same owner (a refresh may have spent the copy in its Secret).
+    fn remove_active(&mut self, uuid: &str) {
+        let Some(old) = self.accounts.remove(uuid) else {
+            return;
+        };
+        let Some(name) = self
+            .shadowed
+            .values()
+            .find(|s| s.account_uuid == uuid)
+            .map(|s| s.secret_name.clone())
+        else {
+            return;
+        };
+        let mut next = self.shadowed.remove(&name).expect("just found");
+        if next.owner == old.owner
+            && next.credentials_json != old.credentials_json
+            && old.token_expires_at > next.token_expires_at
+        {
+            next.credentials_json = old.credentials_json;
+            next.token_expires_at = old.token_expires_at;
+            next.token_healthy = old.token_healthy;
+        }
+        next.cooldown_until = next.cooldown_until.max(old.cooldown_until);
+        self.accounts.insert(uuid.to_owned(), next);
+    }
+
     /// Remove the account a Secret held. Its pods lose their lease; the next
     /// [`Self::reconcile`] places them again.
     pub fn remove_secret(&mut self, secret_name: &str) {
-        self.accounts.retain(|_, a| a.secret_name != secret_name);
+        self.shadowed.remove(secret_name);
+        let gone: Vec<String> = self
+            .accounts
+            .values()
+            .filter(|a| a.secret_name == secret_name)
+            .map(|a| a.account_uuid.clone())
+            .collect();
+        for uuid in gone {
+            self.remove_active(&uuid);
+        }
     }
 
     /// Drop accounts whose Secret is not in `present` (a watcher resync).
     pub fn retain_secrets(&mut self, present: &BTreeSet<String>) {
-        self.accounts
-            .retain(|_, a| present.contains(&a.secret_name));
+        self.shadowed.retain(|name, _| present.contains(name));
+        let gone: Vec<String> = self
+            .accounts
+            .values()
+            .filter(|a| !present.contains(&a.secret_name))
+            .map(|a| a.account_uuid.clone())
+            .collect();
+        for uuid in gone {
+            self.remove_active(&uuid);
+        }
     }
 
     /// Know a pod, keeping the owner already recorded for it (a pod first
@@ -268,20 +360,26 @@ impl LeaseManager {
     pub fn remove_pod(&mut self, pod: &str) {
         self.pods.remove(pod);
         self.leases.remove(pod);
+        self.withdrawn.remove(pod);
     }
 
     /// Re-adopt a lease recorded on the pod (its `active-account` annotation)
     /// after a controller restart. Ignored if the pod already has a lease or
     /// the slot is unknown; capacity is not checked, so a restart never
     /// moves a running pod. A slot the pod's owner may not hold is not
-    /// restored (the next reconcile places the pod within its owner).
+    /// restored (the next reconcile places the pod within its owner), and
+    /// the pod is marked [`Self::withdrawn`]: it still has that credential.
     pub fn restore_lease(&mut self, pod: &str, slot: &str, now: DateTime<Utc>) {
         if self.leases.contains_key(pod) {
             return;
         }
         self.register_pod(pod);
-        if let Some(a) = self.account_by_slot(slot)
-            && self.eligible(pod, a)
+        let Some(a) = self.eligible_slot(pod, slot) else {
+            if self.account_by_slot(slot).is_some() {
+                self.withdrawn.insert(pod.to_owned());
+            }
+            return;
+        };
         {
             let uuid = a.account_uuid.clone();
             self.leases.insert(
@@ -305,6 +403,7 @@ impl LeaseManager {
         let old = self.leases.get(pod).map(|l| l.account_uuid.clone());
         match &uuid {
             Some(u) => {
+                self.withdrawn.remove(pod);
                 let same = old.as_deref() == Some(u.as_str());
                 let assigned_at = if same {
                     self.leases[pod].assigned_at
@@ -339,19 +438,26 @@ impl LeaseManager {
         let mut changes = Vec::new();
 
         // 1. Release leases that are no longer valid: the account is gone,
-        //    unusable, or not the pod's owner's (either label changed).
+        //    unusable, or not the pod's owner's (either label changed). A
+        //    lease the pod may no longer hold is withdrawn: its agent removes
+        //    the credential rather than keeping it.
         let pods: Vec<String> = self.pods.keys().cloned().collect();
         self.leases.retain(|p, _| self.pods.contains_key(p));
+        self.withdrawn.retain(|p| self.pods.contains_key(p));
         let mut released = BTreeSet::new();
         for pod in &pods {
             if let Some(l) = self.leases.get(pod) {
-                let ok = self
-                    .accounts
-                    .get(&l.account_uuid)
-                    .is_some_and(|a| a.usable(now) && self.eligible(pod, a));
+                let (ok, withdraw) = match self.accounts.get(&l.account_uuid) {
+                    Some(a) if !self.eligible(pod, a) => (false, true),
+                    Some(a) => (a.usable(now), false),
+                    None => (false, false),
+                };
                 if !ok {
                     self.leases.remove(pod);
                     released.insert(pod.clone());
+                    if withdraw {
+                        self.withdrawn.insert(pod.clone());
+                    }
                 }
             }
         }
@@ -427,6 +533,7 @@ impl LeaseManager {
                 }
                 match pick {
                     Some(target) => {
+                        self.withdrawn.remove(pod);
                         changes.push(Change {
                             pod: pod.to_owned(),
                             account_uuid: Some(target.clone()),
@@ -469,12 +576,11 @@ impl LeaseManager {
         slot: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<Change>, LeaseError> {
+        // Another owner's slot is reported exactly like a missing one, so a
+        // pod learns nothing about other owners' slot names.
         let a = self
-            .account_by_slot(slot)
+            .eligible_slot(pod, slot)
             .ok_or_else(|| LeaseError::UnknownSlot(slot.to_owned()))?;
-        if !self.eligible(pod, a) {
-            return Err(LeaseError::NotForThisPod(slot.to_owned()));
-        }
         if let Some(until) = a.cooldown_until.filter(|t| *t > now) {
             return Err(LeaseError::Cooling(slot.to_owned(), until));
         }
@@ -542,8 +648,14 @@ impl LeaseManager {
                 cooldown_until: a.cooldown_until.filter(|t| *t > now),
                 token_healthy: a.token_healthy,
                 token_expires_at: a.token_expires_at,
-                available: self.available(a, now),
-                last_error: a.last_error.clone(),
+                available: self.available(a, now) && self.owner_conflict(&a.account_uuid).is_none(),
+                last_error: match self.owner_conflict(&a.account_uuid) {
+                    Some(other) => Some(format!(
+                        "held back: Secret {other:?} carries the same accountUuid with a \
+                         different owner"
+                    )),
+                    None => a.last_error.clone(),
+                },
                 owner: a.owner.clone(),
             })
             .collect();
@@ -570,23 +682,58 @@ impl LeaseManager {
 
     /// Pool-wide counts, naming no account and no pod.
     pub fn pool(&self, now: DateTime<Utc>) -> PoolSummary {
-        let leased = self
-            .pods
-            .keys()
-            .filter(|p| self.lease_of(p).is_some())
-            .count() as u32;
-        PoolSummary {
-            accounts: self.accounts.len() as u32,
-            available: self
-                .accounts
-                .values()
-                .filter(|a| self.available(a, now))
-                .count() as u32,
-            cooling: self.accounts.values().filter(|a| a.cooling(now)).count() as u32,
-            unhealthy: self.accounts.values().filter(|a| !a.token_healthy).count() as u32,
-            pods_leased: leased,
-            pods_waiting: self.pods.len() as u32 - leased,
+        self.summarize(self.accounts.values(), self.pods.keys(), now)
+    }
+
+    /// The counts a pod may see: its owner's accounts and pods only (the
+    /// unowned pool for an unowned pod), so no pod watches another owner's
+    /// seats.
+    pub fn pool_for_pod(&self, pod: &str, now: DateTime<Utc>) -> PoolSummary {
+        let owner = self.pods.get(pod).cloned().flatten();
+        self.summarize(
+            self.accounts.values().filter(|a| self.owner_match(pod, a)),
+            self.pods
+                .iter()
+                .filter(|(_, o)| **o == owner)
+                .map(|(p, _)| p),
+            now,
+        )
+    }
+
+    fn summarize<'a>(
+        &'a self,
+        accounts: impl Iterator<Item = &'a Account>,
+        pods: impl Iterator<Item = &'a String>,
+        now: DateTime<Utc>,
+    ) -> PoolSummary {
+        let mut s = PoolSummary {
+            accounts: 0,
+            available: 0,
+            cooling: 0,
+            unhealthy: 0,
+            pods_leased: 0,
+            pods_waiting: 0,
+        };
+        for a in accounts {
+            s.accounts += 1;
+            if self.available(a, now) && self.owner_conflict(&a.account_uuid).is_none() {
+                s.available += 1;
+            }
+            if a.cooling(now) {
+                s.cooling += 1;
+            }
+            if !a.token_healthy {
+                s.unhealthy += 1;
+            }
         }
+        for p in pods {
+            if self.lease_of(p).is_some() {
+                s.pods_leased += 1;
+            } else {
+                s.pods_waiting += 1;
+            }
+        }
+        s
     }
 
     /// What a worker pod may see: its own lease and account, and the pool's
@@ -611,7 +758,7 @@ impl LeaseManager {
             },
             leases: lease.into_iter().collect(),
             fallback_active: full.fallback_active,
-            pool: full.pool,
+            pool: Some(self.pool_for_pod(pod, now)),
         }
     }
 }
@@ -1040,11 +1187,11 @@ mod tests {
         // Not by a pin, nor by a restored annotation.
         assert_eq!(
             m.use_slot("pc1", "a2", t0()),
-            Err(LeaseError::NotForThisPod("a2".into()))
+            Err(LeaseError::UnknownSlot("a2".into()))
         );
         assert_eq!(
             m.use_slot("pb1", "a2", t0()),
-            Err(LeaseError::NotForThisPod("a2".into()))
+            Err(LeaseError::UnknownSlot("a2".into()))
         );
         m.restore_lease("pc1", "a2", t0());
         assert_eq!(slot_of(&m, "pc1"), None);
@@ -1070,7 +1217,7 @@ mod tests {
         assert_eq!(slot_of(&m, "pu2").as_deref(), Some("s1"));
         assert_eq!(
             m.use_slot("pu1", "a2", t0()),
-            Err(LeaseError::NotForThisPod("a2".into()))
+            Err(LeaseError::UnknownSlot("a2".into()))
         );
         // Without unowned accounts an unowned pod waits.
         m.remove_secret("secret-s1");
@@ -1092,7 +1239,7 @@ mod tests {
         assert_eq!(slot_of(&m, "pu1"), None);
         assert_eq!(
             m.use_slot("pu1", "s1", t0()),
-            Err(LeaseError::NotForThisPod("s1".into()))
+            Err(LeaseError::UnknownSlot("s1".into()))
         );
         assert!(m.unassigned_reason("pu1").contains("no owner"));
         // Owned pods are unaffected.
@@ -1171,6 +1318,128 @@ mod tests {
         // A pod re-registered without a label keeps the owner it had.
         m.register_pod("pb1");
         assert_eq!(m.pod_owner("pb1"), Some("bob"));
+    }
+
+    #[test]
+    fn another_owners_slot_reads_like_a_missing_one() {
+        let mut m = owners_mgr();
+        let theirs = m.use_slot("pb1", "a2", t0()).unwrap_err().to_string();
+        let missing = m.use_slot("pb1", "nope-x", t0()).unwrap_err().to_string();
+        assert_eq!(theirs.replace("a2", "?"), missing.replace("nope-x", "?"));
+    }
+
+    #[test]
+    fn slot_names_resolve_within_the_pods_owner() {
+        // alice and bob both name a slot "main"; alice's uuid sorts first.
+        let mut a = owned("main", "alice", 10, false, 4);
+        a.account_uuid = "uuid-0-alice".into();
+        a.secret_name = "secret-alice-main".into();
+        let mut b = owned("main", "bob", 10, false, 4);
+        b.account_uuid = "uuid-1-bob".into();
+        b.secret_name = "secret-bob-main".into();
+        let mut m = mgr(vec![a, b], &[]);
+        m.register_owned_pod("pb1", Some("bob"));
+        m.use_slot("pb1", "main", t0()).unwrap();
+        assert_eq!(owner_of_lease(&m, "pb1").as_deref(), Some("bob"));
+        // A restart restores bob's own "main".
+        m.register_owned_pod("pb2", Some("bob"));
+        m.restore_lease("pb2", "main", t0());
+        assert_eq!(owner_of_lease(&m, "pb2").as_deref(), Some("bob"));
+        assert!(m.reconcile(t0()).is_empty());
+    }
+
+    #[test]
+    fn taken_back_leases_are_withdrawn_but_exhausted_ones_are_not() {
+        let mut m = owners_mgr();
+        m.reconcile(t0());
+        // Cooling: released, not withdrawn (the agent keeps its files).
+        m.rotate("pb1", None, true, t0() + Duration::hours(1), t0());
+        assert_eq!(slot_of(&m, "pb1"), None);
+        assert!(!m.withdrawn("pb1"));
+        // Relabelled pod: withdrawn.
+        m.register_owned_pod("pa1", Some("carol"));
+        m.reconcile(t0());
+        assert!(m.withdrawn("pa1"));
+        // require_owner: withdrawn.
+        m.set_require_owner(true);
+        m.reconcile(t0());
+        assert!(m.withdrawn("pu1"));
+        // An annotation naming another owner's slot after a restart.
+        let mut m = owners_mgr();
+        m.restore_lease("pb1", "a1", t0());
+        assert!(m.withdrawn("pb1"));
+        // A new lease clears it.
+        m.reconcile(t0());
+        assert_eq!(slot_of(&m, "pb1").as_deref(), Some("b1"));
+        assert!(!m.withdrawn("pb1"));
+    }
+
+    #[test]
+    fn duplicate_uuid_with_another_owner_fails_closed() {
+        let mut m = owners_mgr();
+        m.reconcile(t0());
+        assert_eq!(slot_of(&m, "pu1").as_deref(), Some("s1"));
+        // alice's re-export of the shared login sorts after the old Secret.
+        let mut dup = owned("alice-1", "alice", 1, false, 4);
+        dup.account_uuid = "uuid-s1".into();
+        dup.secret_name = "secret-zz-alice-1".into();
+        assert!(!m.upsert_account(dup.clone()));
+        assert_eq!(m.owner_conflict("uuid-s1"), Some("secret-zz-alice-1"));
+        m.reconcile(t0());
+        // Nobody holds it: not the unowned pod, not alice's.
+        assert!(m.pods_on("uuid-s1").is_empty());
+        assert!(m.withdrawn("pu1"));
+        assert!(m.unassigned_reason("pu1").contains("held back"));
+        let st = m.status(t0());
+        let s1 = st.accounts.iter().find(|a| a.slot_name == "s1").unwrap();
+        assert!(!s1.available);
+        assert!(
+            s1.last_error
+                .as_deref()
+                .unwrap()
+                .contains("secret-zz-alice-1")
+        );
+        // In the other name order too.
+        let mut m2 = owners_mgr();
+        dup.secret_name = "secret-a-alice-1".into();
+        assert!(m2.upsert_account(dup));
+        assert_eq!(m2.owner_conflict("uuid-s1"), Some("secret-s1"));
+        // Deleting the old Secret resolves it: the account is alice's.
+        m.remove_secret("secret-s1");
+        assert_eq!(m.owner_conflict("uuid-s1"), None);
+        assert_eq!(
+            m.account("uuid-s1").unwrap().owner.as_deref(),
+            Some("alice")
+        );
+        m.register_owned_pod("pa9", Some("alice"));
+        m.reconcile(t0());
+        assert_eq!(slot_of(&m, "pa9").as_deref(), Some("alice-1"));
+        assert_eq!(slot_of(&m, "pu1"), None);
+    }
+
+    #[test]
+    fn a_same_owner_duplicate_comes_back_when_the_winner_goes() {
+        let mut m = LeaseManager::new();
+        m.upsert_account(acct("a", 10, false, 4));
+        let mut dup = acct("a", 10, false, 4);
+        dup.secret_name = "secret-z".into();
+        dup.slot_name = "z".into();
+        assert!(!m.upsert_account(dup));
+        assert_eq!(m.owner_conflict("uuid-a"), None);
+        m.remove_secret("secret-a");
+        assert_eq!(m.account("uuid-a").unwrap().slot_name, "z");
+    }
+
+    #[test]
+    fn a_pods_pool_counts_only_its_owner() {
+        let mut m = owners_mgr();
+        m.reconcile(t0());
+        let p = m.status_for_pod("pb1", t0()).pool.unwrap();
+        assert_eq!((p.accounts, p.pods_leased, p.pods_waiting), (1, 1, 0));
+        let p = m.status_for_pod("pu1", t0()).pool.unwrap();
+        assert_eq!((p.accounts, p.pods_leased), (1, 1));
+        // The operator still sees everything.
+        assert_eq!(m.status(t0()).pool.unwrap().accounts, 5);
     }
 
     #[test]

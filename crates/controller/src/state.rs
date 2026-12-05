@@ -102,10 +102,16 @@ impl State {
     /// only the controller knows: token health for an unchanged credential, a
     /// later in-memory cooldown, and a newer in-memory credential whose patch
     /// has not landed yet (a refresh spends the old refresh token, so the
-    /// Secret's older copy must never replace it).
+    /// Secret's older copy must never replace it). Credential and health are
+    /// carried only within the same Secret or the same owner: a Secret of
+    /// another owner that duplicates the uuid never inherits the live token.
     pub fn merge_account(&mut self, mut incoming: Account) -> bool {
         if let Some(existing) = self.leases.account(&incoming.account_uuid) {
-            if existing.credentials_json == incoming.credentials_json {
+            let same_holder =
+                existing.secret_name == incoming.secret_name || existing.owner == incoming.owner;
+            if !same_holder {
+                // Nothing carried over; upsert sees the owner conflict.
+            } else if existing.credentials_json == incoming.credentials_json {
                 incoming.token_healthy = existing.token_healthy;
                 incoming.last_error = existing.last_error.clone().or(incoming.last_error);
             } else if newer(existing.token_expires_at, incoming.token_expires_at) {
@@ -136,6 +142,7 @@ impl State {
             },
             None => LeaseEvent::Unassigned {
                 reason: self.leases.unassigned_reason(pod),
+                revoke: self.leases.withdrawn(pod),
             },
         }
     }
@@ -385,7 +392,10 @@ mod tests {
             "alice's pod waits rather than borrowing bob's account"
         );
         match st.event_for("pa") {
-            LeaseEvent::Unassigned { reason } => assert!(reason.contains("unhealthy"), "{reason}"),
+            LeaseEvent::Unassigned { reason, revoke } => {
+                assert!(reason.contains("unhealthy"), "{reason}");
+                assert!(!revoke, "an exhausted owner keeps its files");
+            }
             other => panic!("{other:?}"),
         }
         // Her account recovers: the pod gets it and turns healthy.
@@ -417,9 +427,64 @@ mod tests {
             Some(&(None, "false".to_string()))
         );
         match st.event_for("p1") {
-            LeaseEvent::Unassigned { reason } => assert!(reason.contains("no owner"), "{reason}"),
+            LeaseEvent::Unassigned { reason, .. } => {
+                assert!(reason.contains("no owner"), "{reason}")
+            }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_withdrawn_lease_tells_the_agent_to_revoke() {
+        let shared = Shared::new(
+            Config::for_tests(),
+            Verifier::insecure(),
+            "test".into(),
+            None,
+        );
+        let mut st = shared.lock();
+        st.leases.upsert_account(Account {
+            owner: Some("alice".into()),
+            ..acct("{}", None)
+        });
+        st.watched_pods.insert("pa".into());
+        st.leases.register_owned_pod("pa", Some("alice"));
+        shared.settle(&mut st, vec![], Utc::now());
+        assert!(matches!(st.event_for("pa"), LeaseEvent::Assigned { .. }));
+        // The pod is relabelled to bob, who has no account: the lease is
+        // taken back and the agent must drop alice's credential.
+        st.leases.register_owned_pod("pa", Some("bob"));
+        shared.settle(&mut st, vec![], Utc::now());
+        match st.event_for("pa") {
+            LeaseEvent::Unassigned { revoke, .. } => assert!(revoke),
+            other => panic!("{other:?}"),
+        }
+        // Back to alice: assigned again, and nothing left to revoke.
+        st.leases.register_owned_pod("pa", Some("alice"));
+        shared.settle(&mut st, vec![], Utc::now());
+        assert!(matches!(st.event_for("pa"), LeaseEvent::Assigned { .. }));
+        assert!(!st.leases.withdrawn("pa"));
+    }
+
+    #[test]
+    fn merge_never_carries_a_credential_across_owners() {
+        let t = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let mut st = State::default();
+        st.leases
+            .upsert_account(acct("live", Some(t + Duration::hours(8))));
+        // A lower-named Secret of another owner with the same uuid and a
+        // stale credential: it does not inherit the live token.
+        let other = Account {
+            secret_name: "a-first".into(),
+            owner: Some("mallory".into()),
+            ..acct("junk", Some(t))
+        };
+        st.merge_account(other);
+        let a = st.leases.account("u").unwrap();
+        assert_eq!(a.secret_name, "a-first");
+        assert_eq!(a.credentials_json, "junk");
+        // And the account is held back for its owner conflict.
+        assert_eq!(st.leases.owner_conflict("u"), Some("s"));
     }
 
     #[test]

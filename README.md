@@ -76,7 +76,45 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
   what they hold).
 - Changing either label takes effect at the next reconcile: a lease the pod's
   owner may no longer hold is dropped and the pod is placed again.
-- The operator's `status` shows each account's owner; a pod's view does not.
+- **Withdrawn means removed.** When a lease is taken back because the pod may
+  no longer hold that account (a label changed, `CSWAP_REQUIRE_OWNER`, or an
+  owner conflict), the pod's agent gets `unassigned` with `revoke: true` and
+  removes `claudeAiOauth` from `.credentials.json` and `oauthAccount` from
+  the global config, under Claude Code's locks; running sessions lose the
+  account at once. A lease lost only because the owner's accounts are
+  cooling, full or unhealthy keeps the files, as before. An agent older than
+  this change ignores `revoke` and keeps the token until it expires (at most
+  the token's lifetime, since only the controller refreshes).
+- **Duplicate Secrets.** Two Secrets with the same `accountUuid` and the same
+  owner: the first by name is used, the other is set aside and takes over if
+  the first is deleted. With **different owners** the account is leased to
+  nobody (holders are withdrawn) until one Secret is deleted or relabelled;
+  the controller logs an error and the operator's `status` shows the account
+  unavailable with the other Secret's name. A Secret never inherits the
+  in-memory credential of another owner's Secret. To hand a login that is
+  already in a shared Secret to a teammate, **relabel that Secret** (or
+  delete it after exporting the owned one), rather than leaving both.
+- Slot names only need to be unique per owner: `cswap use` and restoring a
+  lease after a restart look a slot up among the pod's own accounts, and
+  another owner's slot is reported exactly like a missing one.
+- The operator's `status` shows each account's owner; a pod's view does not,
+  and its `pool` counts cover only its owner's accounts and pods (the unowned
+  ones for an unowned pod).
+
+**Moving a running pod onto owners.** A pod and its accounts change owner
+together or not at all: label the pod first and it is withdrawn from the
+unowned account it holds; label the Secrets first and the unowned pod is
+withdrawn from them. The two labels have different keys, so run the two
+commands back to back:
+
+```sh
+kubectl -n herdr label secret <s1> <s2> cluster-swap.dev/owner-slug=<slug>
+kubectl -n herdr label pod <pod> herdr.dev/owner-slug=<slug>   # and the StatefulSet template
+```
+
+Between them the pod shows `account-healthy: "false"` and its credential is
+removed; the next reconcile writes the owned account back. Do it while no
+session is mid-request.
 
 **Refresh** (`crates/controller/src/refresher.rs`)
 
@@ -107,8 +145,8 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
   `?pod=` gets `403`. A pod streams only while the pod watcher knows it (it
   matches `POD_SELECTOR`), and holds at most 4 streams at once.
 - `cswap use` respects `max-pods` like any other lease.
-- `status` for a pod shows its own lease and account and pool-wide counts
-  (`pool`), not other accounts or pods.
+- `status` for a pod shows its own lease and account and its owner's pool
+  counts (`pool`), not other accounts or pods.
 - The shared `CLUSTER_SWAP_TOKEN` is the **operator** credential: full
   access to every pod and the full status. Use it from the control plane
   (`kubectl port-forward`, or `kubectl exec` into the controller); never

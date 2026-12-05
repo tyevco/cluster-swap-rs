@@ -85,12 +85,26 @@ fn apply_secret(shared: &Shared, s: &Secret) {
     let mut st = shared.lock();
     match parse_secret(s, shared.cfg.default_max_pods) {
         Ok(a) => {
-            let (secret, slot) = (a.secret_name.clone(), a.slot_name.clone());
-            if !st.merge_account(a) {
+            let (secret, slot, uuid) = (
+                a.secret_name.clone(),
+                a.slot_name.clone(),
+                a.account_uuid.clone(),
+            );
+            let active = st.merge_account(a);
+            if let Some(other) = st.leases.owner_conflict(&uuid) {
+                let other = if active { other } else { "" }.to_owned();
+                tracing::error!(
+                    secret,
+                    slot,
+                    other,
+                    "secrets with different owners carry the same accountUuid; \
+                     the account is leased to nobody until one is removed or relabelled"
+                );
+            } else if !active {
                 tracing::warn!(
                     secret,
                     slot,
-                    "secret duplicates another secret's accountUuid; ignored"
+                    "secret duplicates another secret's accountUuid; set aside"
                 );
             }
         }
