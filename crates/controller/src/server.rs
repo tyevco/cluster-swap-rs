@@ -355,6 +355,7 @@ mod tests {
             token_expires_at: cluster_swap_proto::token_expires_at(&creds),
             credentials_json: creds,
             oauth_account_json: format!(r#"{{"accountUuid":"u-{n}"}}"#),
+            owner: None,
         }
     }
 

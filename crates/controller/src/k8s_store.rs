@@ -53,6 +53,12 @@ pub fn parse_secret(s: &Secret, default_max_pods: u32) -> Result<Account, String
             .map_err(|_| format!("bad {}: {v:?}", keys::MAX_PODS))?,
         None => default_max_pods,
     };
+    let owner = s
+        .labels()
+        .get(keys::ACCOUNT_OWNER_LABEL)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
     let cooldown_until = get(keys::COOLDOWN_UNTIL)
         .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
         .map(|t| t.with_timezone(&Utc));
@@ -68,6 +74,7 @@ pub fn parse_secret(s: &Secret, default_max_pods: u32) -> Result<Account, String
         token_healthy: true,
         last_error: get(keys::LAST_ERROR).map(str::to_owned),
         token_expires_at: proto::token_expires_at(&credentials_json),
+        owner,
         account_uuid,
         credentials_json,
         oauth_account_json,
@@ -142,6 +149,15 @@ fn pod_gone(p: &Pod) -> bool {
             .is_some_and(|ph| ph == "Succeeded" || ph == "Failed")
 }
 
+/// The pod's owner slug: its `label` value, trimmed; empty is unowned.
+pub fn pod_owner(p: &Pod, label: &str) -> Option<String> {
+    p.labels()
+        .get(label)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
 fn apply_pod(shared: &Shared, p: &Pod) {
     let name = p.name_any();
     let mut st = shared.lock();
@@ -156,8 +172,9 @@ fn apply_pod(shared: &Shared, p: &Pod) {
         .filter(|s| !s.is_empty())
         .cloned();
     let healthy = ann.get(keys::ACCOUNT_HEALTHY).cloned().unwrap_or_default();
+    let owner = pod_owner(p, &shared.cfg.pod_owner_label);
     st.watched_pods.insert(name.clone());
-    st.leases.register_pod(&name);
+    st.leases.register_owned_pod(&name, owner.as_deref());
     if let Some(slot) = &slot {
         st.leases.restore_lease(&name, slot, Utc::now());
     }
@@ -279,6 +296,37 @@ mod tests {
         assert_eq!(a.priority, 100);
         assert_eq!(a.max_pods, 3);
         assert!(!a.is_fallback);
+    }
+
+    #[test]
+    fn reads_owner_labels() {
+        let mut s = secret(&[], CREDS, ACCT);
+        assert_eq!(parse_secret(&s, 1).unwrap().owner, None);
+        s.metadata.labels = Some(
+            [(keys::ACCOUNT_OWNER_LABEL.to_string(), " alice ".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(parse_secret(&s, 1).unwrap().owner.as_deref(), Some("alice"));
+        // An owner annotation (not a label) does not count.
+        let s = secret(&[(keys::ACCOUNT_OWNER_LABEL, "alice")], CREDS, ACCT);
+        assert_eq!(parse_secret(&s, 1).unwrap().owner, None);
+
+        let mut p = Pod::default();
+        assert_eq!(pod_owner(&p, keys::POD_OWNER_LABEL), None);
+        p.metadata.labels = Some(
+            [(keys::POD_OWNER_LABEL.to_string(), "bob".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(pod_owner(&p, keys::POD_OWNER_LABEL).as_deref(), Some("bob"));
+        assert_eq!(pod_owner(&p, "example.com/owner"), None);
+        p.metadata.labels = Some(
+            [(keys::POD_OWNER_LABEL.to_string(), String::new())]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(pod_owner(&p, keys::POD_OWNER_LABEL), None);
     }
 
     #[test]

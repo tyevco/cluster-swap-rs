@@ -25,6 +25,17 @@ pub struct Config {
     )]
     pub account_selector: String,
 
+    /// Pod label naming the pod's owner slug. A pod carrying it is leased
+    /// only accounts whose Secret carries the same
+    /// `cluster-swap.dev/owner-slug` label.
+    #[arg(long, env = "POD_OWNER_LABEL", default_value = cluster_swap_proto::keys::POD_OWNER_LABEL)]
+    pub pod_owner_label: String,
+
+    /// Lease nothing to pods without an owner label (every pod must belong
+    /// to an owner).
+    #[arg(long, env = "CSWAP_REQUIRE_OWNER")]
+    pub require_owner: bool,
+
     #[arg(long, env = "LISTEN", default_value = "0.0.0.0:9488")]
     pub listen: SocketAddr,
 

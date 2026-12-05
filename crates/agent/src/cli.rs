@@ -234,6 +234,7 @@ mod tests {
             token_expires_at: Some(t + chrono::Duration::minutes(90)),
             available: true,
             last_error: None,
+            owner: None,
         };
         let s = ClusterStatus {
             generated_at: t,

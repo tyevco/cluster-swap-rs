@@ -135,11 +135,7 @@ impl State {
                 oauth_account_json: a.oauth_account_json.clone(),
             },
             None => LeaseEvent::Unassigned {
-                reason: if self.leases.accounts().next().is_none() {
-                    "no accounts configured".into()
-                } else {
-                    "every account is cooling down, full or unhealthy".into()
-                },
+                reason: self.leases.unassigned_reason(pod),
             },
         }
     }
@@ -181,11 +177,13 @@ impl Shared {
         kube: Option<kube::Client>,
     ) -> Arc<Self> {
         let (wake, _) = broadcast::channel(256);
+        let mut state = State::default();
+        state.leases.set_require_owner(cfg.require_owner);
         Arc::new(Shared {
             cfg,
             auth,
             namespace,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(state),
             wake,
             kube,
         })
@@ -292,6 +290,7 @@ pub fn credentials_patch(credentials_json: &str) -> Value {
 mod tests {
     use super::*;
     use chrono::{Duration, TimeZone};
+    use clap::Parser;
 
     fn acct(creds: &str, exp: Option<DateTime<Utc>>) -> Account {
         Account {
@@ -308,6 +307,7 @@ mod tests {
             credentials_json: creds.into(),
             oauth_account_json: "{}".into(),
             token_expires_at: exp,
+            owner: None,
         }
     }
 
@@ -352,6 +352,74 @@ mod tests {
         let fx = shared.settle(&mut st, vec![], Utc::now());
         assert!(fx.pod_annotations.is_empty());
         assert!(fx.wake.is_empty());
+    }
+
+    #[test]
+    fn an_owner_without_a_healthy_account_marks_the_pod_unhealthy() {
+        let shared = Shared::new(
+            Config::for_tests(),
+            Verifier::insecure(),
+            "test".into(),
+            None,
+        );
+        let mut st = shared.lock();
+        // bob's account is healthy and free, alice's is unhealthy.
+        st.leases.upsert_account(Account {
+            owner: Some("alice".into()),
+            ..acct("{}", None)
+        });
+        st.leases.mark_unhealthy("u", "invalid_grant");
+        st.leases.upsert_account(Account {
+            secret_name: "s-bob".into(),
+            slot_name: "b".into(),
+            account_uuid: "u-bob".into(),
+            owner: Some("bob".into()),
+            ..acct("{}", None)
+        });
+        st.watched_pods.insert("pa".into());
+        st.leases.register_owned_pod("pa", Some("alice"));
+        let fx = shared.settle(&mut st, vec![], Utc::now());
+        assert_eq!(
+            fx.pod_annotations.get("pa"),
+            Some(&(None, "false".to_string())),
+            "alice's pod waits rather than borrowing bob's account"
+        );
+        match st.event_for("pa") {
+            LeaseEvent::Unassigned { reason } => assert!(reason.contains("unhealthy"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        // Her account recovers: the pod gets it and turns healthy.
+        st.leases.set_credentials("u", "{}".into());
+        let fx = shared.settle(&mut st, vec![], Utc::now());
+        assert_eq!(
+            fx.pod_annotations.get("pa"),
+            Some(&(Some("a".to_string()), "true".to_string()))
+        );
+    }
+
+    #[test]
+    fn require_owner_comes_from_config() {
+        let cfg = Config::parse_from([
+            "test",
+            "--insecure-no-auth",
+            "--auth",
+            "shared",
+            "--require-owner",
+        ]);
+        let shared = Shared::new(cfg, Verifier::insecure(), "test".into(), None);
+        let mut st = shared.lock();
+        st.leases.upsert_account(acct("{}", None));
+        st.watched_pods.insert("p1".into());
+        st.leases.register_owned_pod("p1", None);
+        let fx = shared.settle(&mut st, vec![], Utc::now());
+        assert_eq!(
+            fx.pod_annotations.get("p1"),
+            Some(&(None, "false".to_string()))
+        );
+        match st.event_for("p1") {
+            LeaseEvent::Unassigned { reason } => assert!(reason.contains("no owner"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
