@@ -1,29 +1,58 @@
 //! The GitHub App side: app JWTs, installations, installation tokens, and
 //! the App's bot identity.
 //!
-//! An installation token is good for an hour; one is cached per installation
-//! and minted again 10 minutes before it expires. Minting happens under one
-//! lock, so many pods asking at once cause one request to GitHub.
+//! An installation token is good for an hour. Tokens are cached per
+//! (installation, repository scope) and minted again 10 minutes before they
+//! expire. Every token is minted with a fixed permission set (by default
+//! contents, pull requests and issues write, metadata read: no workflows, no
+//! administration); a request naming a repository also restricts the token to
+//! that one repository.
+//!
+//! Locks are never held across a request to GitHub except a per-key one, so
+//! many pods asking for the same token at once cause one mint, and a slow
+//! GitHub blocks nobody else. An owner the App is not installed on is
+//! remembered for a minute, and installations are listed again at most once
+//! a minute, so unknown owners cannot turn into a stream of GitHub calls.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 /// Minted again when less than this is left.
 const REFRESH_BEFORE: Duration = Duration::from_secs(600);
+/// Installations are listed again at most this often (on a miss).
+pub const RELIST_EVERY: Duration = Duration::from_secs(60);
+/// Most tokens and remembered misses kept.
+const CACHE_CAP: usize = 1024;
+
+/// The default permission set of a minted token.
+pub fn default_permissions() -> Value {
+    json!({
+        "contents": "write",
+        "pull_requests": "write",
+        "metadata": "read",
+        "issues": "write",
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
     #[error("the GitHub App is not installed on {0}; install it there first")]
     NotInstalled(String),
-    #[error("the App is installed on several accounts ({0}); ask for one with ?owner=")]
+    #[error("the GitHub App's installation on {0} cannot reach repository {1}")]
+    RepoNotAccessible(String, String),
+    #[error("the App is installed on several accounts ({0}); ask for one with ?owner= or ?repo=")]
     Ambiguous(String),
     #[error("the GitHub App is not installed anywhere yet")]
     NoInstallations,
+    #[error("{0}")]
+    BadRequest(String),
     #[error("GitHub: {0}")]
     Upstream(String),
 }
@@ -41,6 +70,9 @@ pub struct Token {
     pub expires_at: DateTime<Utc>,
     /// The account the installation belongs to, as GitHub spells it.
     pub owner: String,
+    /// The one repository the token is limited to, when one was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// Who commits made with the App's tokens should be by.
@@ -54,21 +86,96 @@ pub struct Identity {
     pub email: String,
 }
 
+/// A GitHub account login: letters, digits and hyphens.
+pub fn valid_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= 39
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A repository name: letters, digits, `.`, `_` and `-`.
+pub fn valid_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// What a pod asks for: an owner (else the default, else the only
+/// installation), optionally narrowed to one repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Want {
+    pub owner: Option<String>,
+    pub repo: Option<String>,
+}
+
+impl Want {
+    /// From the `owner` and `repo` (`owner/name`) query parameters.
+    pub fn parse(owner: Option<&str>, repo: Option<&str>) -> Result<Want, BrokerError> {
+        let owner = owner.map(str::trim).filter(|o| !o.is_empty());
+        if let Some(o) = owner
+            && !valid_owner(o)
+        {
+            return Err(BrokerError::BadRequest(format!("invalid owner {o:?}")));
+        }
+        let Some(repo) = repo.map(str::trim).filter(|r| !r.is_empty()) else {
+            return Ok(Want {
+                owner: owner.map(str::to_owned),
+                repo: None,
+            });
+        };
+        let (ro, name) = repo.split_once('/').ok_or_else(|| {
+            BrokerError::BadRequest(format!("repo must be owner/name, got {repo:?}"))
+        })?;
+        if !valid_owner(ro) || !valid_repo_name(name) {
+            return Err(BrokerError::BadRequest(format!("invalid repo {repo:?}")));
+        }
+        if let Some(o) = owner
+            && !o.eq_ignore_ascii_case(ro)
+        {
+            return Err(BrokerError::BadRequest(format!(
+                "owner {o:?} does not match repo {repo:?}"
+            )));
+        }
+        Ok(Want {
+            owner: Some(ro.to_owned()),
+            repo: Some(name.to_owned()),
+        })
+    }
+}
+
 pub struct App {
     id: u64,
     key: EncodingKey,
     api: String,
     default_owner: Option<String>,
+    permissions: Value,
     http: reqwest::Client,
-    state: Mutex<State>,
+    state: StdMutex<State>,
+    /// One listing of installations at a time.
+    listing: Mutex<()>,
+    identity: Mutex<Option<Identity>>,
 }
+
+/// (installation id, lowercased repository name or none)
+type Key = (u64, Option<String>);
 
 #[derive(Default)]
 struct State {
     /// lowercased account login -> (installation id, login as GitHub spells it)
     installations: HashMap<String, (u64, String)>,
-    tokens: HashMap<u64, Token>,
-    identity: Option<Identity>,
+    /// When installations were last listed (or tried).
+    listed_at: Option<Instant>,
+    /// Owners found not installed, by lowercased login.
+    misses: HashMap<String, Instant>,
+    tokens: HashMap<Key, Token>,
+    /// One mint per key at a time.
+    minting: HashMap<Key, Arc<Mutex<()>>>,
 }
 
 #[derive(Serialize)]
@@ -107,12 +214,32 @@ impl App {
             key: EncodingKey::from_rsa_pem(private_key_pem)?,
             api: api.trim_end_matches('/').to_owned(),
             default_owner: default_owner.filter(|o| !o.is_empty()),
+            permissions: default_permissions(),
             http: reqwest::Client::builder()
                 .user_agent("cluster-github-broker")
                 .timeout(Duration::from_secs(20))
                 .build()?,
-            state: Mutex::new(State::default()),
+            state: StdMutex::new(State::default()),
+            listing: Mutex::new(()),
+            identity: Mutex::new(None),
         })
+    }
+
+    /// Mint tokens with this permission set (a JSON object of GitHub App
+    /// permission names to `read` / `write`) instead of the default.
+    pub fn with_permissions(mut self, permissions: Value) -> anyhow::Result<Self> {
+        let Value::Object(m) = &permissions else {
+            anyhow::bail!("permissions must be a JSON object");
+        };
+        if m.is_empty() || !m.values().all(|v| v == "read" || v == "write") {
+            anyhow::bail!("permissions must map names to \"read\" or \"write\"");
+        }
+        self.permissions = permissions;
+        Ok(self)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A JWT that authenticates as the App itself (10 minutes, backdated a
@@ -128,16 +255,18 @@ impl App {
             .map_err(|e| BrokerError::Upstream(format!("signing the app JWT: {e}")))
     }
 
-    async fn call<T: for<'de> Deserialize<'de>>(
-        &self,
-        req: reqwest::RequestBuilder,
-    ) -> Result<T, BrokerError> {
-        let resp = req
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, BrokerError> {
+        Ok(req
             .bearer_auth(self.jwt()?)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
-            .await?;
+            .await?)
+    }
+
+    async fn decode<T: for<'de> Deserialize<'de>>(
+        resp: reqwest::Response,
+    ) -> Result<T, BrokerError> {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -149,9 +278,16 @@ impl App {
         Ok(resp.json().await?)
     }
 
+    async fn call<T: for<'de> Deserialize<'de>>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T, BrokerError> {
+        Self::decode(self.send(req).await?).await
+    }
+
     pub async fn identity(&self) -> Result<Identity, BrokerError> {
-        let mut st = self.state.lock().await;
-        if let Some(i) = &st.identity {
+        let mut cached = self.identity.lock().await;
+        if let Some(i) = &*cached {
             return Ok(i.clone());
         }
         #[derive(Deserialize)]
@@ -188,12 +324,24 @@ impl App {
             name: bot,
             slug: app.slug,
         };
-        st.identity = Some(id.clone());
+        *cached = Some(id.clone());
         Ok(id)
     }
 
-    async fn refresh_installations(&self, st: &mut State) -> Result<(), BrokerError> {
-        st.installations.clear();
+    /// List installations again, unless that happened in the last
+    /// [`RELIST_EVERY`]. The new map replaces the old only when the whole
+    /// listing succeeded.
+    async fn relist(&self) -> Result<(), BrokerError> {
+        let _one = self.listing.lock().await;
+        if self
+            .lock()
+            .listed_at
+            .is_some_and(|t| t.elapsed() < RELIST_EVERY)
+        {
+            return Ok(());
+        }
+        self.lock().listed_at = Some(Instant::now());
+        let mut fresh = HashMap::new();
         for page in 1.. {
             let batch: Vec<Installation> = self
                 .call(
@@ -204,76 +352,200 @@ impl App {
                 .await?;
             let done = batch.len() < 100;
             for i in batch {
-                st.installations
-                    .insert(i.account.login.to_lowercase(), (i.id, i.account.login));
+                fresh.insert(i.account.login.to_lowercase(), (i.id, i.account.login));
             }
             if done {
                 break;
             }
         }
+        let mut st = self.lock();
+        st.installations = fresh;
+        st.misses.clear();
         Ok(())
     }
 
-    /// A token for `owner`'s installation (else the default owner, else the
-    /// only installation).
-    pub async fn token(&self, owner: Option<&str>) -> Result<Token, BrokerError> {
-        let mut st = self.state.lock().await;
-        let wanted = owner
-            .filter(|o| !o.is_empty())
-            .map(str::to_owned)
-            .or_else(|| self.default_owner.clone());
-
-        let pick = |st: &State| -> Result<Option<(u64, String)>, BrokerError> {
-            match &wanted {
-                Some(o) => Ok(st.installations.get(&o.to_lowercase()).cloned()),
-                None => match st.installations.len() {
-                    0 => Ok(None),
-                    1 => Ok(st.installations.values().next().cloned()),
-                    _ => {
-                        let mut all: Vec<_> =
-                            st.installations.values().map(|(_, l)| l.clone()).collect();
-                        all.sort();
-                        Err(BrokerError::Ambiguous(all.join(", ")))
-                    }
-                },
-            }
-        };
-        // A newly installed account is found by listing again on a miss.
-        let (id, login) = match pick(&st)? {
-            Some(found) => found,
-            None => {
-                self.refresh_installations(&mut st).await?;
-                match pick(&st)? {
-                    Some(found) => found,
-                    None => {
-                        return Err(match &wanted {
-                            Some(o) => BrokerError::NotInstalled(o.clone()),
-                            None => BrokerError::NoInstallations,
-                        });
-                    }
+    /// The installation for `wanted` (else the only one), from what is known.
+    fn pick(&self, wanted: Option<&str>) -> Result<Option<(u64, String)>, BrokerError> {
+        let st = self.lock();
+        match wanted {
+            Some(o) => Ok(st.installations.get(&o.to_lowercase()).cloned()),
+            None => match st.installations.len() {
+                0 => Ok(None),
+                1 => Ok(st.installations.values().next().cloned()),
+                _ => {
+                    let mut all: Vec<_> =
+                        st.installations.values().map(|(_, l)| l.clone()).collect();
+                    all.sort();
+                    Err(BrokerError::Ambiguous(all.join(", ")))
                 }
-            }
-        };
+            },
+        }
+    }
 
-        if let Some(t) = st.tokens.get(&id) {
-            let left = (t.expires_at - Utc::now()).to_std().unwrap_or_default();
-            if left > REFRESH_BEFORE {
-                return Ok(t.clone());
+    async fn installation(&self, wanted: Option<&str>) -> Result<(u64, String), BrokerError> {
+        if let Some(found) = self.pick(wanted)? {
+            return Ok(found);
+        }
+        let not_found = || match wanted {
+            Some(o) => BrokerError::NotInstalled(o.to_owned()),
+            None => BrokerError::NoInstallations,
+        };
+        // A recent miss for this owner: answer without asking GitHub.
+        if let Some(o) = wanted {
+            let st = self.lock();
+            if st
+                .misses
+                .get(&o.to_lowercase())
+                .is_some_and(|t| t.elapsed() < RELIST_EVERY)
+            {
+                return Err(not_found());
             }
         }
-        let fresh: AccessToken = self
-            .call(
+        // A newly installed account is found by listing again.
+        self.relist().await?;
+        match self.pick(wanted)? {
+            Some(found) => Ok(found),
+            None => {
+                if let Some(o) = wanted {
+                    let mut st = self.lock();
+                    if st.misses.len() >= CACHE_CAP {
+                        st.misses.retain(|_, t| t.elapsed() < RELIST_EVERY);
+                        if st.misses.len() >= CACHE_CAP {
+                            st.misses.clear();
+                        }
+                    }
+                    st.misses.insert(o.to_lowercase(), Instant::now());
+                }
+                Err(not_found())
+            }
+        }
+    }
+
+    fn fresh_cached(&self, key: &Key) -> Option<Token> {
+        let st = self.lock();
+        let t = st.tokens.get(key)?;
+        let left = (t.expires_at - Utc::now()).to_std().unwrap_or_default();
+        (left > REFRESH_BEFORE).then(|| t.clone())
+    }
+
+    /// A token for the wanted owner's installation (else the default owner,
+    /// else the only installation), limited to one repository when asked.
+    pub async fn token(&self, want: &Want) -> Result<Token, BrokerError> {
+        let wanted = want.owner.clone().or_else(|| self.default_owner.clone());
+        let (id, login) = self.installation(wanted.as_deref()).await?;
+        let key: Key = (id, want.repo.as_ref().map(|r| r.to_lowercase()));
+        if let Some(t) = self.fresh_cached(&key) {
+            return Ok(t);
+        }
+        let gate = self.lock().minting.entry(key.clone()).or_default().clone();
+        let _minting = gate.lock().await;
+        // Someone else may have minted it while we waited.
+        if let Some(t) = self.fresh_cached(&key) {
+            return Ok(t);
+        }
+        let mut body = json!({ "permissions": self.permissions });
+        if let Some(repo) = &want.repo {
+            body["repositories"] = json!([repo]);
+        }
+        let resp = self
+            .send(
                 self.http
-                    .post(format!("{}/app/installations/{id}/access_tokens", self.api)),
+                    .post(format!("{}/app/installations/{id}/access_tokens", self.api))
+                    .json(&body),
             )
             .await?;
+        // GitHub answers 422 for a repository the installation cannot reach.
+        if let Some(repo) = &want.repo
+            && matches!(resp.status().as_u16(), 404 | 422)
+        {
+            return Err(BrokerError::RepoNotAccessible(login, repo.clone()));
+        }
+        let fresh: AccessToken = Self::decode(resp).await?;
         let t = Token {
             token: fresh.token,
             expires_at: fresh.expires_at,
             owner: login,
+            repository: want.repo.clone(),
         };
-        tracing::info!(owner = %t.owner, expires_at = %t.expires_at, "minted an installation token");
-        st.tokens.insert(id, t.clone());
+        tracing::info!(
+            owner = %t.owner,
+            repository = ?t.repository,
+            expires_at = %t.expires_at,
+            "minted an installation token"
+        );
+        let mut st = self.lock();
+        if st.tokens.len() >= CACHE_CAP {
+            let now = Utc::now();
+            st.tokens.retain(|_, t| t.expires_at > now);
+            if st.tokens.len() >= CACHE_CAP {
+                st.tokens.clear();
+            }
+            st.minting.retain(|_, g| Arc::strong_count(g) > 1);
+        }
+        st.tokens.insert(key, t.clone());
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn want_validates_owner_and_repo() {
+        assert_eq!(Want::parse(None, None).unwrap(), Want::default());
+        assert_eq!(
+            Want::parse(Some("GKS-Tools"), None)
+                .unwrap()
+                .owner
+                .as_deref(),
+            Some("GKS-Tools")
+        );
+        let w = Want::parse(None, Some("tyevco/cluster-swap-rs")).unwrap();
+        assert_eq!(w.owner.as_deref(), Some("tyevco"));
+        assert_eq!(w.repo.as_deref(), Some("cluster-swap-rs"));
+        assert!(Want::parse(Some("TYEVCO"), Some("tyevco/x.y_z")).is_ok());
+        for (o, r) in [
+            (Some("a/b"), None),
+            (Some("a b"), None),
+            (Some("../x"), None),
+            (None, Some("noslash")),
+            (None, Some("a/b/c")),
+            (None, Some("a/..")),
+            (None, Some("a/b?x=1")),
+            (None, Some("a_b/c")),
+            (Some("other"), Some("tyevco/x")),
+        ] {
+            assert!(
+                matches!(Want::parse(o, r), Err(BrokerError::BadRequest(_))),
+                "{o:?} {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permissions_must_be_read_or_write() {
+        let app = || {
+            App::new(
+                1,
+                include_bytes!("../tests/test-app-key.pem"),
+                "http://x",
+                None,
+            )
+        };
+        assert!(
+            app()
+                .unwrap()
+                .with_permissions(json!({"contents": "read"}))
+                .is_ok()
+        );
+        assert!(
+            app()
+                .unwrap()
+                .with_permissions(json!({"contents": "admin"}))
+                .is_err()
+        );
+        assert!(app().unwrap().with_permissions(json!([])).is_err());
+        assert!(app().unwrap().with_permissions(json!({})).is_err());
     }
 }

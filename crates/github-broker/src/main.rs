@@ -2,18 +2,32 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::{Context, bail};
 use clap::Parser;
-use cluster_github_broker::github::App;
+use cluster_github_broker::github::{App, default_permissions};
 use cluster_github_broker::server::{AppState, router};
+use cluster_k8s_auth::{AuthMode, DEFAULT_WORKER_SERVICE_ACCOUNT, KubeReviewer, Verifier};
 
 #[derive(Parser)]
 #[command(name = "cluster-github-broker", version, about)]
 struct Config {
     #[arg(long, env = "LISTEN", default_value = "0.0.0.0:9490")]
     listen: SocketAddr,
-    /// Bearer token pods present.
+    /// The operator's bearer token (full access). Required with `--auth
+    /// shared`; optional with `--auth k8s`. Never give it to worker pods.
     #[arg(long, env = "GITHUB_BROKER_TOKEN", hide_env_values = true)]
-    token: String,
+    token: Option<String>,
+    /// How callers authenticate: `k8s` (worker pods by their projected
+    /// ServiceAccount token, checked with TokenReview; the operator by
+    /// GITHUB_BROKER_TOKEN) or `shared` (GITHUB_BROKER_TOKEN only).
+    #[arg(long = "auth", env = "AUTH_MODE", default_value = "k8s")]
+    auth_mode: AuthMode,
+    /// Audience worker tokens must be bound to.
+    #[arg(long, env = "TOKEN_AUDIENCE", default_value = "github-broker")]
+    token_audience: String,
+    /// The ServiceAccount worker pods run as.
+    #[arg(long, env = "WORKER_SERVICE_ACCOUNT", default_value = DEFAULT_WORKER_SERVICE_ACCOUNT)]
+    worker_service_account: String,
     /// The GitHub App's numeric id (its settings page, "App ID").
     #[arg(long, env = "GITHUB_APP_ID")]
     app_id: u64,
@@ -23,6 +37,10 @@ struct Config {
     /// The account or org used when a pod doesn't name one.
     #[arg(long, env = "GITHUB_DEFAULT_OWNER")]
     default_owner: Option<String>,
+    /// Permissions of every minted token, as a JSON object
+    /// (default: contents, pull_requests, issues write; metadata read).
+    #[arg(long, env = "GITHUB_TOKEN_PERMISSIONS")]
+    permissions: Option<String>,
     /// GitHub's API (GitHub Enterprise Server: https://<host>/api/v3).
     #[arg(long, env = "GITHUB_API_URL", default_value = "https://api.github.com")]
     api: String,
@@ -30,22 +48,52 @@ struct Config {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // reqwest's rustls needs one crypto provider picked when several are built in.
+    // reqwest's and kube's rustls need one crypto provider picked when
+    // several are built in.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,kube=warn".into()),
         )
         .init();
     let cfg = Config::parse();
     let pem = std::fs::read(&cfg.private_key_file)?;
-    let app = App::new(cfg.app_id, &pem, &cfg.api, cfg.default_owner.clone())?;
-    let state = Arc::new(AppState {
-        app,
-        token: cfg.token,
-    });
+    let permissions = match &cfg.permissions {
+        Some(p) => serde_json::from_str(p).context("GITHUB_TOKEN_PERMISSIONS is not JSON")?,
+        None => default_permissions(),
+    };
+    let app = App::new(cfg.app_id, &pem, &cfg.api, cfg.default_owner.clone())?
+        .with_permissions(permissions)
+        .context("GITHUB_TOKEN_PERMISSIONS")?;
+    let operator = cfg.token.clone().filter(|t| !t.is_empty());
+    let auth = match cfg.auth_mode {
+        AuthMode::K8s => {
+            let client = kube::Client::try_default().await.context(
+                "connecting to the Kubernetes API (for TokenReview; --auth shared runs without it)",
+            )?;
+            Verifier::k8s(
+                operator,
+                Arc::new(KubeReviewer(client)),
+                &cfg.token_audience,
+                &cfg.worker_service_account,
+            )
+        }
+        AuthMode::Shared => match operator {
+            Some(t) => Verifier::shared(t),
+            None => bail!("--auth shared needs GITHUB_BROKER_TOKEN"),
+        },
+    };
+    let state = Arc::new(AppState { app, auth });
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
-    tracing::info!(addr = %cfg.listen, app_id = cfg.app_id, default_owner = ?cfg.default_owner, "listening");
+    tracing::info!(
+        addr = %cfg.listen,
+        app_id = cfg.app_id,
+        default_owner = ?cfg.default_owner,
+        auth = %cfg.auth_mode,
+        audience = cfg.token_audience,
+        "listening"
+    );
     axum::serve(listener, router(state)).await?;
     Ok(())
 }

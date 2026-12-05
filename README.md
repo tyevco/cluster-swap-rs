@@ -175,6 +175,49 @@ projected token, re-read on every request; wins over the next one),
 pod's account and the pool's counts. To rotate automatically when a session hits a limit, call
 `cswap report-limit` from a Claude Code hook or from herdr-agent.
 
+## GitHub token broker (`crates/github-broker`)
+
+`cluster-github-broker` holds a GitHub App's private key and gives worker
+pods hour-long installation tokens, so no long-lived GitHub credential
+reaches a pod.
+
+| endpoint | reply |
+|---|---|
+| `GET /v1/github/token?repo=<owner>/<name>` | a token limited to that one repository |
+| `GET /v1/github/token?owner=<login>` | a token for the owner's whole installation |
+| `GET /v1/github/identity` | the App's bot as a git author |
+
+- **Who may call.** As for the controller: a worker pod presents its
+  projected token with audience `github-broker`
+  (`/var/run/secrets/herdr/github-broker/token`, client env
+  `GITHUB_BROKER_TOKEN_FILE`), checked with a `TokenReview`;
+  `GITHUB_BROKER_TOKEN` is the operator's. Every token issued is logged with
+  the pod and the owner and repository (never the token).
+- **Least privilege.** Every token is minted with `GITHUB_TOKEN_PERMISSIONS`
+  (default `{"contents":"write","pull_requests":"write","metadata":"read","issues":"write"}`:
+  no workflows, no administration). Ask with `repo=` to also limit it to one
+  repository; prefer that. Owners must match `^[A-Za-z0-9-]+$`, repository
+  names `^[A-Za-z0-9._-]+$`.
+- **Caching.** Tokens are cached per (installation, repository) and minted
+  again 10 minutes before expiry, one mint per key at a time. An owner the
+  App is not installed on is remembered for a minute, and installations are
+  listed again at most once a minute, so a newly installed account can take
+  up to a minute to appear.
+- **Deploy.** The broker now needs its own ServiceAccount with its token
+  mounted (to call the API) and the `herdr-tokenreview` ClusterRole bound to
+  it.
+
+| Env | Default | |
+|---|---|---|
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_FILE` | required | the App |
+| `GITHUB_DEFAULT_OWNER` | | owner when a pod names none |
+| `GITHUB_TOKEN_PERMISSIONS` | see above | JSON object of permission → `read`/`write` |
+| `GITHUB_BROKER_TOKEN` | required with `shared` | the operator's bearer token |
+| `AUTH_MODE` (`--auth`) | `k8s` | `k8s` or `shared` |
+| `TOKEN_AUDIENCE` | `github-broker` | |
+| `WORKER_SERVICE_ACCOUNT` | `system:serviceaccount:herdr:herdr-worker` | |
+| `GITHUB_API_URL` | `https://api.github.com` | GitHub Enterprise: `https://<host>/api/v3` |
+
 ## Caveats
 
 - **Sharing an account (`max-pods` > 1).** Pods on the same account share
