@@ -5,6 +5,11 @@
 //! only refresher, and pushes a new access token well before the old one
 //! expires. A pod's Claude Code therefore cannot refresh on its own, and
 //! there is nothing to report back.
+//!
+//! An `Unassigned` event normally leaves the files alone (the account is
+//! only cooling or full); one with `revoke` set means the lease was taken
+//! back because the pod may no longer hold that account, and the daemon
+//! removes the credential.
 
 use std::time::Duration;
 
@@ -88,8 +93,30 @@ async fn handle(ev: LeaseEvent) {
                 Err(e) => tracing::error!(error = %e, "writer task panicked"),
             }
         }
-        LeaseEvent::Unassigned { reason } => {
+        LeaseEvent::Unassigned {
+            reason,
+            revoke: false,
+        } => {
             tracing::warn!(reason, "no account available; keeping the current files");
+        }
+        LeaseEvent::Unassigned {
+            reason,
+            revoke: true,
+        } => {
+            // The pod may no longer hold the account it has: remove it.
+            let result = tokio::task::spawn_blocking(move || Writer::from_process().revoke()).await;
+            match result {
+                Ok(Ok(written)) => tracing::warn!(
+                    reason,
+                    credentials = written.credentials,
+                    config = written.config,
+                    "lease withdrawn; credential removed"
+                ),
+                Ok(Err(e)) => {
+                    tracing::error!(reason, error = %e, "removing withdrawn lease failed")
+                }
+                Err(e) => tracing::error!(error = %e, "writer task panicked"),
+            }
         }
     }
 }

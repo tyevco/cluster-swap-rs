@@ -33,8 +33,14 @@ pub enum LeaseEvent {
         oauth_account_json: String,
     },
     /// No account is available for this pod (all cooling down or unhealthy).
-    /// The agent leaves the current files alone.
-    Unassigned { reason: String },
+    /// The agent leaves the current files alone, unless `revoke` is set: the
+    /// lease was taken back because the pod may no longer hold that account
+    /// (an owner changed), and the agent removes the credential it has.
+    Unassigned {
+        reason: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        revoke: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,10 +82,22 @@ mod tests {
 
     #[test]
     fn lease_event_is_tagged() {
-        let e = LeaseEvent::Unassigned { reason: "x".into() };
+        let e = LeaseEvent::Unassigned {
+            reason: "x".into(),
+            revoke: false,
+        };
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
             r#"{"type":"unassigned","reason":"x"}"#
+        );
+        let r: LeaseEvent =
+            serde_json::from_str(r#"{"type":"unassigned","reason":"x","revoke":true}"#).unwrap();
+        assert_eq!(
+            r,
+            LeaseEvent::Unassigned {
+                reason: "x".into(),
+                revoke: true
+            }
         );
         let r: RotateRequest = serde_json::from_str("{}").unwrap();
         assert_eq!(r, RotateRequest::default());

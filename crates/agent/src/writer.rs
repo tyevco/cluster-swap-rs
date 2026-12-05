@@ -112,6 +112,55 @@ impl Writer {
         })
     }
 
+    /// Remove a withdrawn lease: drop `claudeAiOauth` from the credential
+    /// file (keeping machine-shared fields such as MCP OAuth; the file goes
+    /// when nothing else is left, or when it is not a JSON object) and the
+    /// `oauthAccount` key from the global config, under the same locks as
+    /// [`Self::apply`]. An unreadable config is left alone.
+    pub fn revoke(&self) -> Result<Written> {
+        let _credentials_lock = claude_credentials_lock(&self.env, claude_locks::DEFAULT_TIMEOUT)?;
+        let _config_lock = claude_config_lock(&self.env, claude_locks::DEFAULT_TIMEOUT)?;
+
+        let cred_path = self.credentials_path();
+        let credentials = match read_optional(&cred_path)? {
+            None => false,
+            Some(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(mut m)) => {
+                    if m.remove("claudeAiOauth").is_none() {
+                        false
+                    } else if m.is_empty() {
+                        remove_file(&cred_path)?;
+                        true
+                    } else {
+                        self.write(&cred_path, &pyjson::dumps_indent2(&Value::Object(m)))?;
+                        true
+                    }
+                }
+                _ => {
+                    remove_file(&cred_path)?;
+                    true
+                }
+            },
+        };
+
+        let config_path = self.config_path();
+        let config = match read_optional(&config_path)? {
+            Some(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(mut m)) if m.contains_key("oauthAccount") => {
+                    m.remove("oauthAccount");
+                    self.write(&config_path, &pyjson::dumps_indent2(&Value::Object(m)))?;
+                    true
+                }
+                _ => false,
+            },
+            None => false,
+        };
+        Ok(Written {
+            credentials,
+            config,
+        })
+    }
+
     fn write(&self, path: &std::path::Path, text: &str) -> Result<()> {
         if let Some(parent) = path.parent() {
             self.env.check_write(parent)?;
@@ -139,6 +188,14 @@ impl Writer {
         let text = read_optional(&self.config_path()).ok()??;
         let v: Value = serde_json::from_str(&text).ok()?;
         Some(v.get("oauthAccount")?.to_string())
+    }
+}
+
+fn remove_file(path: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
     }
 }
 
@@ -249,6 +306,55 @@ mod tests {
         std::fs::write(&cfg, "{not json").unwrap();
         assert!(w.apply(CREDS, ACCT).is_err());
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn revoke_removes_the_lease_and_keeps_the_rest() {
+        let (_d, w) = sandbox();
+        let p = w.credentials_path();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"claudeAiOauth":{"accessToken":"old"},"mcpOAuth":{"srv":"tok"}}"#,
+        )
+        .unwrap();
+        let cfg = w.config_path();
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            r#"{"numStartups": 7, "oauthAccount": {"accountUuid": "u-1"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            w.revoke().unwrap(),
+            Written {
+                credentials: true,
+                config: true
+            }
+        );
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v.get("claudeAiOauth").is_none());
+        assert_eq!(v["mcpOAuth"]["srv"], "tok");
+        let c: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert!(c.get("oauthAccount").is_none());
+        assert_eq!(c["numStartups"], 7);
+        assert_eq!(w.live_account_uuid(), None);
+        // Idempotent.
+        assert_eq!(
+            w.revoke().unwrap(),
+            Written {
+                credentials: false,
+                config: false
+            }
+        );
+        assert!(!claude_locks::config_lock_dir(&w.env).exists());
+
+        // A file holding only the lease goes entirely.
+        std::fs::remove_file(&p).unwrap();
+        w.apply(CREDS, ACCT).unwrap();
+        w.revoke().unwrap();
+        assert!(!p.exists());
     }
 
     #[test]
