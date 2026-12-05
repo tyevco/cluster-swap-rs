@@ -2,15 +2,16 @@
 //! App's public key, the way GitHub does. tests/test-app-key.pem is a key
 //! made for these tests only.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use cluster_github_broker::github::{App, Identity, Token};
+use cluster_github_broker::github::{App, Identity, Token, Want};
 use cluster_github_broker::server::{AppState, router};
+use cluster_k8s_auth::{DEFAULT_WORKER_SERVICE_ACCOUNT, FakeReviewer, Verifier};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Value, json};
 
@@ -21,6 +22,9 @@ const BROKER_TOKEN: &str = "pods-secret";
 
 struct Fake {
     minted: AtomicU32,
+    listed: AtomicU32,
+    /// The JSON body of each mint, in order.
+    bodies: Mutex<Vec<Value>>,
 }
 
 fn check_jwt(h: &HeaderMap) -> Result<(), StatusCode> {
@@ -40,6 +44,8 @@ fn check_jwt(h: &HeaderMap) -> Result<(), StatusCode> {
 async fn fake_github() -> (String, Arc<Fake>) {
     let fake = Arc::new(Fake {
         minted: AtomicU32::new(0),
+        listed: AtomicU32::new(0),
+        bodies: Mutex::new(Vec::new()),
     });
     let app = Router::new()
         .route(
@@ -64,7 +70,8 @@ async fn fake_github() -> (String, Arc<Fake>) {
         )
         .route(
             "/app/installations",
-            get(|h: HeaderMap| async move {
+            get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
+                f.listed.fetch_add(1, Ordering::SeqCst);
                 check_jwt(&h).map(|_| {
                     Json(json!([
                         {"id": 1, "account": {"login": "GKS-Tools"}},
@@ -76,8 +83,18 @@ async fn fake_github() -> (String, Arc<Fake>) {
         .route(
             "/app/installations/{id}/access_tokens",
             post(
-                |State(f): State<Arc<Fake>>, h: HeaderMap, Path(id): Path<u64>| async move {
+                |State(f): State<Arc<Fake>>,
+                 h: HeaderMap,
+                 Path(id): Path<u64>,
+                 Json(body): Json<Value>| async move {
                     check_jwt(&h)?;
+                    // Like GitHub: a repository outside the installation is 422.
+                    if let Some(repos) = body["repositories"].as_array()
+                        && repos.iter().any(|r| r != "cluster-swap-rs")
+                    {
+                        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                    }
+                    f.bodies.lock().unwrap().push(body);
                     let n = f.minted.fetch_add(1, Ordering::SeqCst) + 1;
                     let exp = chrono::Utc::now() + chrono::Duration::hours(1);
                     Ok::<_, StatusCode>((
@@ -95,11 +112,24 @@ async fn fake_github() -> (String, Arc<Fake>) {
 }
 
 async fn broker(api: &str, default_owner: Option<&str>) -> String {
+    broker_with(api, default_owner, Verifier::shared(BROKER_TOKEN.into())).await
+}
+
+/// `--auth k8s` with a fake TokenReview: `pod:<name>` is that pod's token,
+/// BROKER_TOKEN the operator's.
+async fn broker_k8s(api: &str) -> String {
+    let auth = Verifier::k8s(
+        Some(BROKER_TOKEN.into()),
+        Arc::new(FakeReviewer::default()),
+        "github-broker",
+        DEFAULT_WORKER_SERVICE_ACCOUNT,
+    );
+    broker_with(api, None, auth).await
+}
+
+async fn broker_with(api: &str, default_owner: Option<&str>, auth: Verifier) -> String {
     let app = App::new(APP_ID, KEY, api, default_owner.map(str::to_owned)).unwrap();
-    let state = Arc::new(AppState {
-        app,
-        token: BROKER_TOKEN.into(),
-    });
+    let state = Arc::new(AppState { app, auth });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, router(state)).await.unwrap() });
@@ -107,9 +137,13 @@ async fn broker(api: &str, default_owner: Option<&str>) -> String {
 }
 
 async fn fetch(url: &str) -> (u16, Value) {
+    fetch_as(url, BROKER_TOKEN).await
+}
+
+async fn fetch_as(url: &str, token: &str) -> (u16, Value) {
     let r = reqwest::Client::new()
         .get(url)
-        .bearer_auth(BROKER_TOKEN)
+        .bearer_auth(token)
         .send()
         .await
         .unwrap();
@@ -201,6 +235,127 @@ async fn a_wrong_key_is_refused_by_github() {
         .unwrap()
         .stdout;
     let app = App::new(APP_ID, &other, &api, None).unwrap();
-    let err = app.token(Some("tyevco")).await.unwrap_err();
+    let want = Want {
+        owner: Some("tyevco".into()),
+        repo: None,
+    };
+    let err = app.token(&want).await.unwrap_err();
     assert!(err.to_string().contains("401"), "{err}");
+}
+
+#[tokio::test]
+async fn pods_authenticate_with_their_projected_token() {
+    let (api, _) = fake_github().await;
+    let b = broker_k8s(&api).await;
+    let (st, v) = fetch_as(
+        &format!("{b}/v1/github/token?owner=tyevco"),
+        "pod:herdr-worker-0",
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    for bad in [
+        "junk",
+        "other-sa:herdr-worker-0",
+        "wrong-aud:herdr-worker-0",
+    ] {
+        let (st, _) = fetch_as(&format!("{b}/v1/github/token?owner=tyevco"), bad).await;
+        assert_eq!(st, 401, "{bad}");
+    }
+    let (st, _) = fetch_as(&format!("{b}/v1/github/token?owner=tyevco"), "unavailable").await;
+    assert_eq!(st, 503);
+    // The operator token still works.
+    let (st, _) = fetch(&format!("{b}/v1/github/token?owner=tyevco")).await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn tokens_carry_a_fixed_permission_set_and_a_repo_scope() {
+    let (api, fake) = fake_github().await;
+    let b = broker_k8s(&api).await;
+    let pod = "pod:herdr-worker-0";
+
+    let (st, v) = fetch_as(
+        &format!("{b}/v1/github/token?repo=tyevco/cluster-swap-rs"),
+        pod,
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    let t: Token = serde_json::from_value(v).unwrap();
+    assert_eq!(t.owner, "tyevco");
+    assert_eq!(t.repository.as_deref(), Some("cluster-swap-rs"));
+    {
+        let bodies = fake.bodies.lock().unwrap();
+        let body = bodies.last().unwrap();
+        assert_eq!(body["repositories"], json!(["cluster-swap-rs"]));
+        assert_eq!(
+            body["permissions"],
+            json!({"contents": "write", "pull_requests": "write", "metadata": "read", "issues": "write"})
+        );
+        assert!(body["permissions"].get("workflows").is_none());
+        assert!(body["permissions"].get("administration").is_none());
+    }
+
+    // The owner-wide token is a separate cache entry, with the same
+    // permissions and no repository list.
+    let (_, v) = fetch_as(&format!("{b}/v1/github/token?owner=tyevco"), pod).await;
+    assert_ne!(v["token"], t.token);
+    assert!(v.get("repository").is_none());
+    let body = fake.bodies.lock().unwrap().last().unwrap().clone();
+    assert!(body.get("repositories").is_none());
+    assert_eq!(body["permissions"]["contents"], "write");
+
+    // Cached per (installation, repo).
+    let (_, v) = fetch_as(
+        &format!("{b}/v1/github/token?repo=TYEVCO/Cluster-Swap-RS"),
+        pod,
+    )
+    .await;
+    assert_eq!(v["token"], t.token);
+    assert_eq!(fake.minted.load(Ordering::SeqCst), 2);
+
+    // A repository the installation cannot reach.
+    let (st, v) = fetch_as(&format!("{b}/v1/github/token?repo=tyevco/secret"), pod).await;
+    assert_eq!(st, 404, "{v}");
+}
+
+#[tokio::test]
+async fn owner_and_repo_are_validated() {
+    let (api, fake) = fake_github().await;
+    let b = broker_k8s(&api).await;
+    for q in [
+        "owner=a%2Fb",
+        "owner=..",
+        "repo=tyevco",
+        "repo=tyevco/a/b",
+        "repo=tyevco/..",
+        "repo=ty_evco/x",
+        "owner=gks-tools&repo=tyevco/cluster-swap-rs",
+    ] {
+        let (st, v) = fetch_as(&format!("{b}/v1/github/token?{q}"), "pod:p").await;
+        assert_eq!(st, 400, "{q}: {v}");
+    }
+    assert_eq!(
+        fake.listed.load(Ordering::SeqCst),
+        0,
+        "nothing reached GitHub"
+    );
+}
+
+#[tokio::test]
+async fn unknown_owners_do_not_hammer_github() {
+    let (api, fake) = fake_github().await;
+    let b = broker(&api, None).await;
+    for i in 0..20 {
+        let (st, _) = fetch(&format!("{b}/v1/github/token?owner=nobody-{}", i % 3)).await;
+        assert_eq!(st, 404);
+    }
+    assert_eq!(
+        fake.listed.load(Ordering::SeqCst),
+        1,
+        "installations listed once a minute at most"
+    );
+    // Known owners are still served from the listing.
+    let (st, _) = fetch(&format!("{b}/v1/github/token?owner=tyevco")).await;
+    assert_eq!(st, 200);
+    assert_eq!(fake.listed.load(Ordering::SeqCst), 1);
 }
