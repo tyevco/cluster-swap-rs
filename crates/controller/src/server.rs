@@ -199,6 +199,14 @@ fn unknown_pod() -> Response {
     )
 }
 
+fn too_many_moves(pod: &str) -> Response {
+    tracing::warn!(pod, "refused a move: over the pod's hourly limit");
+    error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "this pod has moved too often in the last hour",
+    )
+}
+
 async fn rotate(
     State(shared): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -211,17 +219,47 @@ async fn rotate(
     };
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let now = Utc::now();
-    let rate_limited = req.reason.as_deref() != Some(REASON_MANUAL);
+    let mut rate_limited = req.reason.as_deref() != Some(REASON_MANUAL);
     // Never shorter than a minute (a reset already past would re-offer the
-    // account at once), never longer than a week.
+    // account at once), never longer than MAX_COOLDOWN_SECS.
+    let cfg = &shared.cfg;
     let reset_at = req
         .reset_at
-        .unwrap_or(now + Duration::seconds(shared.cfg.default_cooldown_secs))
-        .clamp(now + Duration::minutes(1), now + Duration::days(7));
+        .unwrap_or(now + Duration::seconds(cfg.default_cooldown_secs))
+        .clamp(
+            now + Duration::minutes(1),
+            now + Duration::seconds(cfg.max_cooldown_secs.max(60)),
+        );
     let (fx, lease) = {
         let mut st = shared.lock();
         if !st.is_live(&pod) {
             return unknown_pod();
+        }
+        // A worker pod's reports are rate-limited: past the limit a report
+        // only moves the pod, so one pod cannot cool the pool. Its moves are
+        // capped too, since each hands it another account's credential.
+        if !caller.is_operator() {
+            if rate_limited
+                && !st.reports.allow(
+                    &pod,
+                    now,
+                    Duration::seconds(cfg.rate_limit_report_interval_secs),
+                    cfg.rate_limit_reports_per_hour,
+                )
+            {
+                tracing::warn!(
+                    pod,
+                    "rate-limit report over the pod's limit; moving it without a cooldown"
+                );
+                rate_limited = false;
+            }
+            if !rate_limited
+                && !st
+                    .moves
+                    .allow(&pod, now, Duration::zero(), cfg.pod_moves_per_hour)
+            {
+                return too_many_moves(&pod);
+            }
         }
         let before = st
             .leases
@@ -265,6 +303,14 @@ async fn use_slot(
         if !st.is_live(&pod) {
             return unknown_pod();
         }
+        if !caller.is_operator()
+            && !st
+                .moves
+                .allow(&pod, now, Duration::zero(), shared.cfg.pod_moves_per_hour)
+        {
+            return too_many_moves(&pod);
+        }
+        tracing::info!(pod, %caller, slot = req.slot_name, "pin requested");
         st.leases
             .use_slot(&pod, &req.slot_name, now)
             .map(|changes| {
@@ -758,5 +804,111 @@ mod tests {
                 .credentials_json
                 .contains("\"y\"")
         );
+    }
+
+    #[tokio::test]
+    async fn a_pods_reports_are_capped_in_length_and_rate() {
+        let shared = shared_k8s();
+        shared.reconcile_now().await;
+        let app = router(shared.clone());
+        let far = (Utc::now() + Duration::days(7)).to_rfc3339();
+        let report = format!(r#"{{"reason":"rate_limit","reset_at":"{far}"}}"#);
+        let first = shared
+            .lock()
+            .leases
+            .lease_of("p1")
+            .unwrap()
+            .account_uuid
+            .clone();
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/pods/p1/rotate",
+            Some(&report),
+            Some("pod:p1"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let until = shared
+            .lock()
+            .leases
+            .account(&first)
+            .unwrap()
+            .cooldown_until
+            .unwrap();
+        assert!(
+            until <= Utc::now() + Duration::seconds(shared.cfg.max_cooldown_secs),
+            "a week-long reset is clamped: {until}"
+        );
+
+        // A second report at once cools nothing more; it only moves the pod.
+        let second = shared
+            .lock()
+            .leases
+            .lease_of("p1")
+            .unwrap()
+            .account_uuid
+            .clone();
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/pods/p1/rotate",
+            Some(&report),
+            Some("pod:p1"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            shared
+                .lock()
+                .leases
+                .account(&second)
+                .unwrap()
+                .cooldown_until
+                .is_none(),
+            "the throttled report did not cool {second}"
+        );
+        // The operator is not throttled.
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/pods/p2/rotate",
+            Some(&report),
+            Some("operator"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/pods/p2/rotate",
+            Some(&report),
+            Some("operator"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_pods_moves_are_capped() {
+        let shared = shared_k8s();
+        shared.reconcile_now().await;
+        let app = router(shared.clone());
+        let next = Some(r#"{"reason":"manual"}"#);
+        for _ in 0..shared.cfg.pod_moves_per_hour {
+            let (s, _) = call(&app, "POST", "/v1/pods/p1/rotate", next, Some("pod:p1")).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        let (s, _) = call(&app, "POST", "/v1/pods/p1/rotate", next, Some("pod:p1")).await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/pods/p1/use",
+            Some(r#"{"slot_name":"c"}"#),
+            Some("pod:p1"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     }
 }

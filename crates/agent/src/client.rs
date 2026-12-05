@@ -60,6 +60,9 @@ impl Client {
     pub fn new(base: &str, token: Token) -> Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
+            // A half-open connection (the controller's node gone) is noticed
+            // by the kernel; the daemon's idle timeout catches the rest.
+            .tcp_keepalive(std::time::Duration::from_secs(30))
             .user_agent(concat!("cswap-agent/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Client {

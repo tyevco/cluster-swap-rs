@@ -21,6 +21,9 @@ use crate::writer::Writer;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const WATCH_EVERY: Duration = Duration::from_secs(5);
+/// The controller sends an SSE keep-alive every 15 s: a stream silent for
+/// this long is dead, and the daemon reconnects.
+const STREAM_IDLE: Duration = Duration::from_secs(60);
 
 /// What the agent last installed.
 #[derive(Debug, Clone, Default)]
@@ -58,7 +61,13 @@ async fn stream_once(
     tracing::info!(pod, "connected to controller");
     let mut body = resp.bytes_stream();
     let mut parser = SseParser::default();
-    while let Some(chunk) = body.next().await {
+    loop {
+        let Some(chunk) = tokio::time::timeout(STREAM_IDLE, body.next())
+            .await
+            .map_err(|_| anyhow::anyhow!("no data from the controller for {STREAM_IDLE:?}"))?
+        else {
+            break;
+        };
         for ev in parser.feed(&chunk?) {
             if ev.event != LEASE_EVENT {
                 continue;

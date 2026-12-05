@@ -64,6 +64,26 @@ pub struct Config {
     #[arg(long, env = "DEFAULT_COOLDOWN_SECS", default_value_t = 3600)]
     pub default_cooldown_secs: i64,
 
+    /// Longest cooldown a rate-limit report can set (a report's `reset_at`
+    /// is clamped to it). Claude's usage windows reset within 5 hours.
+    #[arg(long, env = "MAX_COOLDOWN_SECS", default_value_t = 18000)]
+    pub max_cooldown_secs: i64,
+
+    /// A worker pod's rate-limit reports: at least this long apart. A report
+    /// inside the interval only moves the pod, cooling nothing.
+    #[arg(long, env = "RATE_LIMIT_REPORT_INTERVAL_SECS", default_value_t = 300)]
+    pub rate_limit_report_interval_secs: i64,
+
+    /// A worker pod's rate-limit reports that cool an account, per hour.
+    #[arg(long, env = "RATE_LIMIT_REPORTS_PER_HOUR", default_value_t = 3)]
+    pub rate_limit_reports_per_hour: u32,
+
+    /// Moves a worker pod may ask for itself (`cswap next`, `cswap use`, and
+    /// reports past their limit), per hour. Each move hands the pod another
+    /// account's credential.
+    #[arg(long, env = "POD_MOVES_PER_HOUR", default_value_t = 12)]
+    pub pod_moves_per_hour: u32,
+
     /// Refresh an access token this long before it expires. Claude Code
     /// refreshes on its own inside its 5-minute buffer
     /// (`cswap_core::oauth::OAUTH_EXPIRY_BUFFER_MS`); refreshing well before

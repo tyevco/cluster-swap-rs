@@ -47,6 +47,13 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
 - When a pod reports a rate limit, the account cools down for the whole
   cluster and every pod on it moves at once. A report naming an account the
   pod has already left has no effect.
+- A cooldown lasts at most `MAX_COOLDOWN_SECS` (5 hours), whatever reset
+  time the report names.
+- A worker pod's reports are rate-limited: at least 5 minutes apart and at
+  most 3 an hour. A report past the limit only moves that pod and cools
+  nothing. A pod may also move itself (`next`, `use`, or an over-limit
+  report) at most 12 times an hour; past that it gets `429`. The operator
+  token is not limited.
 - Leases are stored in pod annotations, so pods keep their account across a
   controller restart.
 
@@ -57,6 +64,9 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
   refresh buffer.
 - After a refresh, the new token goes into memory first, then to the pods,
   then to the Secret. If the Secret patch fails, it is retried on every tick.
+- If the account's credential changes while a refresh is in flight (a
+  re-login lands in the Secret), the refresh's result is discarded, success
+  or failure.
 - If a pod's Claude Code refreshes on its own anyway, the agent sees the newer
   token and posts it back. The controller adopts it if its `expiresAt` is
   later.
@@ -89,6 +99,9 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
 - In the global config it replaces only the `oauthAccount` key and leaves
   every other key alone.
 - It respects `CLAUDE_CONFIG_DIR`.
+- The lease stream uses TCP keep-alive, and the agent reconnects when the
+  stream is silent for 60 seconds (the controller sends a keep-alive every
+  15).
 
 ## Pod annotations (the scheduler contract)
 
@@ -138,6 +151,10 @@ refreshes it, and a local Claude Code refresh would spend the same token.
 | `DEFAULT_COOLDOWN_SECS` | `3600` | when a report has no reset time |
 | `REFRESH_AHEAD_SECS` | `1800` | |
 | `TICK_SECS` | `30` | reconcile / refresh check |
+| `MAX_COOLDOWN_SECS` | `18000` | longest cooldown a report can set |
+| `RATE_LIMIT_REPORT_INTERVAL_SECS` | `300` | a pod's reports at least this far apart |
+| `RATE_LIMIT_REPORTS_PER_HOUR` | `3` | a pod's cooling reports per hour |
+| `POD_MOVES_PER_HOUR` | `12` | moves a pod may ask for itself per hour |
 
 ## CLI (inside a worker pod)
 
