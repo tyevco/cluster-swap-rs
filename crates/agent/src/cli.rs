@@ -148,11 +148,30 @@ pub fn render_status(s: &ClusterStatus, pod: Option<&str>) -> String {
     let mine = pod
         .and_then(|p| s.leases.iter().find(|l| l.pod == p))
         .map(|l| l.account_uuid.as_str());
+    // The owner column appears only when some account has an owner (the
+    // operator's view of a pool with owned seats); a pod's view has none.
+    let owners = s.accounts.iter().any(|a| a.owner.is_some());
+    let owner_col = |o: Option<&str>| {
+        if owners {
+            format!("{:<16} ", o.unwrap_or("-"))
+        } else {
+            String::new()
+        }
+    };
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "  {:<20} {:<8} {:>4} {:>9}  {:<10} STATE",
-        "SLOT", "KIND", "PRIO", "PODS", "TOKEN"
+        "  {:<20} {}{:<8} {:>4} {:>9}  {:<10} STATE",
+        "SLOT",
+        if owners {
+            format!("{:<16} ", "OWNER")
+        } else {
+            String::new()
+        },
+        "KIND",
+        "PRIO",
+        "PODS",
+        "TOKEN"
     );
     for a in &s.accounts {
         let state = if let Some(t) = a.cooldown_until {
@@ -177,13 +196,14 @@ pub fn render_status(s: &ClusterStatus, pod: Option<&str>) -> String {
         };
         let _ = writeln!(
             out,
-            "{} {:<20} {:<8} {:>4} {:>4}/{:<4}  {:<10} {}",
+            "{} {:<20} {}{:<8} {:>4} {:>4}/{:<4}  {:<10} {}",
             if Some(a.account_uuid.as_str()) == mine {
                 "*"
             } else {
                 " "
             },
             a.slot_name,
+            owner_col(a.owner.as_deref()),
             if a.is_fallback { "fallback" } else { "primary" },
             a.priority,
             a.active_pods,
@@ -256,5 +276,15 @@ mod tests {
         assert!(fb_line.starts_with('*'), "{out}");
         assert!(fb_line.contains("1h30m"));
         assert!(out.contains("fallback accounts in use"));
+        assert!(!out.contains("OWNER"), "no owners, no column: {out}");
+
+        let mut owned = s.clone();
+        owned.accounts[0].owner = Some("alice".into());
+        let out = render_status(&owned, None);
+        assert!(out.lines().next().unwrap().contains("OWNER"), "{out}");
+        let a_line = out.lines().find(|l| l.contains(" a ")).unwrap();
+        assert!(a_line.contains("alice"), "{out}");
+        let fb_line = out.lines().find(|l| l.contains(" fb ")).unwrap();
+        assert!(fb_line.contains(" - "), "{out}");
     }
 }

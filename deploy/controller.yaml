@@ -38,6 +38,9 @@ spec:
           env:
             - name: POD_SELECTOR
               value: app=herdr-worker
+            # "true": lease nothing to pods without a herdr.dev/owner-slug label.
+            - name: CSWAP_REQUIRE_OWNER
+              value: "false"
             - name: CLUSTER_SWAP_TOKEN
               valueFrom:
                 secretKeyRef:
