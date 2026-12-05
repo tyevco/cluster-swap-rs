@@ -5,7 +5,7 @@
 //! The lock is a `std::sync::Mutex` and is never held across an `.await`;
 //! Kubernetes writes run after it is released, from what was decided under it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
@@ -40,6 +40,46 @@ pub struct State {
     /// Secrets whose credential patch failed; the tick re-sends the
     /// in-memory credential (the Secret's copy may hold a spent token).
     pub dirty_secrets: HashSet<String>,
+    /// Rate-limit reports per worker pod.
+    pub reports: Throttle,
+    /// Self-requested moves per worker pod.
+    pub moves: Throttle,
+}
+
+/// Per-pod event limiter: at most `per_hour` events in any hour, and at
+/// least `min_interval` between two.
+#[derive(Debug, Default)]
+pub struct Throttle {
+    seen: HashMap<String, VecDeque<DateTime<Utc>>>,
+}
+
+impl Throttle {
+    /// Record an event for `pod` if the limits allow it.
+    pub fn allow(
+        &mut self,
+        pod: &str,
+        now: DateTime<Utc>,
+        min_interval: chrono::Duration,
+        per_hour: u32,
+    ) -> bool {
+        let hour_ago = now - chrono::Duration::hours(1);
+        let q = self.seen.entry(pod.to_owned()).or_default();
+        while q.front().is_some_and(|t| *t <= hour_ago) {
+            q.pop_front();
+        }
+        let ok = q.len() < per_hour as usize && q.back().is_none_or(|t| now - *t >= min_interval);
+        if ok {
+            q.push_back(now);
+        }
+        if q.is_empty() {
+            self.seen.remove(pod);
+        }
+        ok
+    }
+
+    pub fn forget(&mut self, pod: &str) {
+        self.seen.remove(pod);
+    }
 }
 
 impl State {
@@ -53,6 +93,8 @@ impl State {
         if !self.is_live(pod) {
             self.leases.remove_pod(pod);
             self.annotated.remove(pod);
+            self.reports.forget(pod);
+            self.moves.forget(pod);
         }
     }
 
@@ -307,6 +349,26 @@ mod tests {
         let fx = shared.settle(&mut st, vec![], Utc::now());
         assert!(fx.pod_annotations.is_empty());
         assert!(fx.wake.is_empty());
+    }
+
+    #[test]
+    fn throttle_spaces_and_caps_events() {
+        let t = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let mut th = Throttle::default();
+        let gap = Duration::minutes(5);
+        assert!(th.allow("p", t, gap, 3));
+        assert!(!th.allow("p", t + Duration::minutes(4), gap, 3), "too soon");
+        assert!(th.allow("q", t, gap, 3), "per pod");
+        assert!(th.allow("p", t + Duration::minutes(5), gap, 3));
+        assert!(th.allow("p", t + Duration::minutes(10), gap, 3));
+        assert!(
+            !th.allow("p", t + Duration::minutes(30), gap, 3),
+            "hourly cap"
+        );
+        assert!(
+            th.allow("p", t + Duration::minutes(61), gap, 3),
+            "window slides"
+        );
     }
 
     #[test]
