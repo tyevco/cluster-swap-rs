@@ -397,6 +397,7 @@ dependencies = [
  "futures",
  "k8s-openapi",
  "kube",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",

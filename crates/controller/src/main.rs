@@ -7,6 +7,10 @@ use tokio::sync::watch;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // kube and the OAuth refresh both use rustls, which panics on the first
+    // TLS connection when more than one crypto backend is compiled in, as
+    // here: pick one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
