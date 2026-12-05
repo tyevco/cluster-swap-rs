@@ -403,6 +403,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cluster-k8s-auth"
+version = "0.1.0"
+dependencies = [
+ "k8s-openapi",
+ "kube",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cluster-swap-controller"
 version = "0.1.0"
 dependencies = [
@@ -412,6 +423,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
+ "cluster-k8s-auth",
  "cluster-swap-proto",
  "cswap-core",
  "futures",

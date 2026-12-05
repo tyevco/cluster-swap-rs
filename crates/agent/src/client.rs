@@ -1,5 +1,7 @@
 //! HTTP client for the controller, and a minimal Server-Sent Events parser.
 
+use std::path::PathBuf;
+
 use anyhow::{Context, Result, bail};
 use cluster_swap_proto::{
     ClusterStatus, ErrorBody, LeaseResponse, RotateRequest, SyncTokenRequest, SyncTokenResponse,
@@ -8,15 +10,54 @@ use cluster_swap_proto::{
 use reqwest::{RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 
+/// Where the bearer token comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Token {
+    None,
+    /// A literal token (`CLUSTER_SWAP_TOKEN`): the operator's, or tests.
+    Literal(String),
+    /// A file re-read on every request (`CLUSTER_SWAP_TOKEN_FILE`): the pod's
+    /// projected ServiceAccount token, which the kubelet rotates.
+    File(PathBuf),
+}
+
+impl Token {
+    /// The file wins over the literal, so a pod never falls back to a shared
+    /// token while its projected one is configured.
+    pub fn from_options(file: Option<PathBuf>, literal: Option<String>) -> Token {
+        match (file, literal) {
+            (Some(f), _) if !f.as_os_str().is_empty() => Token::File(f),
+            (_, Some(t)) if !t.is_empty() => Token::Literal(t),
+            _ => Token::None,
+        }
+    }
+
+    fn current(&self) -> Result<Option<String>> {
+        Ok(match self {
+            Token::None => None,
+            Token::Literal(t) => Some(t.clone()),
+            Token::File(f) => {
+                let t = std::fs::read_to_string(f)
+                    .with_context(|| format!("reading the token file {}", f.display()))?;
+                let t = t.trim();
+                if t.is_empty() {
+                    bail!("the token file {} is empty", f.display());
+                }
+                Some(t.to_owned())
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     base: String,
-    token: Option<String>,
+    token: Token,
     http: reqwest::Client,
 }
 
 impl Client {
-    pub fn new(base: &str, token: Option<String>) -> Result<Self> {
+    pub fn new(base: &str, token: Token) -> Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .user_agent(concat!("cswap-agent/", env!("CARGO_PKG_VERSION")))
@@ -28,11 +69,11 @@ impl Client {
         })
     }
 
-    fn auth(&self, rb: RequestBuilder) -> RequestBuilder {
-        match &self.token {
+    fn auth(&self, rb: RequestBuilder) -> Result<RequestBuilder> {
+        Ok(match self.token.current()? {
             Some(t) => rb.bearer_auth(t),
             None => rb,
-        }
+        })
     }
 
     async fn json<T: DeserializeOwned>(resp: Response) -> Result<T> {
@@ -52,7 +93,7 @@ impl Client {
                 self.http
                     .get(format!("{}/v1/stream", self.base))
                     .query(&[("pod", pod)]),
-            )
+            )?
             .header("accept", "text/event-stream")
             .send()
             .await
@@ -66,7 +107,7 @@ impl Client {
     }
 
     pub async fn status(&self) -> Result<ClusterStatus> {
-        let rb = self.auth(self.http.get(format!("{}/v1/status", self.base)));
+        let rb = self.auth(self.http.get(format!("{}/v1/status", self.base)))?;
         Self::json(
             rb.timeout(std::time::Duration::from_secs(15))
                 .send()
@@ -79,12 +120,12 @@ impl Client {
         let rb = self.auth(
             self.http
                 .post(format!("{}/v1/pods/{pod}/rotate", self.base)),
-        );
+        )?;
         Self::json(rb.json(req).send().await?).await
     }
 
     pub async fn use_slot(&self, pod: &str, slot: &str) -> Result<LeaseResponse> {
-        let rb = self.auth(self.http.post(format!("{}/v1/pods/{pod}/use", self.base)));
+        let rb = self.auth(self.http.post(format!("{}/v1/pods/{pod}/use", self.base)))?;
         Self::json(
             rb.json(&UseRequest {
                 slot_name: slot.to_owned(),
@@ -103,7 +144,7 @@ impl Client {
         let rb = self.auth(
             self.http
                 .post(format!("{}/v1/accounts/{uuid}/sync-token", self.base)),
-        );
+        )?;
         Self::json(
             rb.json(&SyncTokenRequest { credentials_json })
                 .send()
@@ -164,6 +205,24 @@ impl SseParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_file_is_reread_and_wins_over_the_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("token");
+        std::fs::write(&f, "first\n").unwrap();
+        let t = Token::from_options(Some(f.clone()), Some("shared".into()));
+        assert_eq!(t.current().unwrap().as_deref(), Some("first"));
+        std::fs::write(&f, "rotated").unwrap();
+        assert_eq!(t.current().unwrap().as_deref(), Some("rotated"));
+        std::fs::write(&f, "").unwrap();
+        assert!(t.current().is_err());
+        assert_eq!(
+            Token::from_options(None, Some("shared".into())),
+            Token::Literal("shared".into())
+        );
+        assert_eq!(Token::from_options(None, None), Token::None);
+    }
 
     #[test]
     fn parses_split_chunks_comments_and_crlf() {

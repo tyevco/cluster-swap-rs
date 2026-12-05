@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use cluster_k8s_auth::{AuthMode, KubeReviewer, Verifier};
 use cluster_swap_controller::config::Config;
 use cluster_swap_controller::state::Shared;
 use cluster_swap_controller::{k8s_store, refresher, server};
@@ -18,9 +21,6 @@ async fn main() -> Result<()> {
         )
         .init();
     let cfg = Config::parse();
-    if cfg.token.is_none() && !cfg.insecure_no_auth {
-        bail!("set CLUSTER_SWAP_TOKEN (or pass --insecure-no-auth for local testing)");
-    }
     let client = kube::Client::try_default()
         .await
         .context("connecting to the Kubernetes API")?;
@@ -29,12 +29,33 @@ async fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(|| client.default_namespace().to_owned());
     let listen = cfg.listen;
+    let auth = if cfg.insecure_no_auth {
+        tracing::warn!("--insecure-no-auth: every caller is the operator");
+        Verifier::insecure()
+    } else {
+        match cfg.auth_mode {
+            AuthMode::K8s => Verifier::k8s(
+                cfg.token.clone(),
+                Arc::new(KubeReviewer(client.clone())),
+                &cfg.token_audience,
+                &cfg.worker_service_account,
+            ),
+            AuthMode::Shared => match cfg.token.clone() {
+                Some(t) if !t.is_empty() => Verifier::shared(t),
+                _ => bail!(
+                    "--auth shared needs CLUSTER_SWAP_TOKEN (or pass --insecure-no-auth for local testing)"
+                ),
+            },
+        }
+    };
     tracing::info!(
         namespace,
         pods = cfg.pod_selector,
+        auth = %cfg.auth_mode,
+        audience = cfg.token_audience,
         "starting cluster-swap-controller"
     );
-    let shared = Shared::new(cfg, namespace, Some(client.clone()));
+    let shared = Shared::new(cfg, auth, namespace, Some(client.clone()));
 
     let (ready_tx, ready_rx) = watch::channel(false);
     tokio::spawn(k8s_store::watch_secrets(
