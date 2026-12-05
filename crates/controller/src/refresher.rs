@@ -199,6 +199,7 @@ mod tests {
             token_expires_at: proto::token_expires_at(creds),
             credentials_json: creds.into(),
             oauth_account_json: "{}".into(),
+            owner: None,
         });
         shared.lock().refreshing.insert("u".into());
         shared

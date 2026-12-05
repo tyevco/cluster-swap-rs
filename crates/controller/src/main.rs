@@ -53,6 +53,8 @@ async fn main() -> Result<()> {
         pods = cfg.pod_selector,
         auth = %cfg.auth_mode,
         audience = cfg.token_audience,
+        owner_label = cfg.pod_owner_label,
+        require_owner = cfg.require_owner,
         "starting cluster-swap-controller"
     );
     let shared = Shared::new(cfg, auth, namespace, Some(client.clone()));

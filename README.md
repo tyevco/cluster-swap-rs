@@ -57,6 +57,27 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
 - Leases are stored in pod annotations, so pods keep their account across a
   controller restart.
 
+**Owners: each teammate on their own seats**
+
+- An account Secret may carry the label `cluster-swap.dev/owner-slug: <slug>`,
+  and a worker pod the label `herdr.dev/owner-slug: <slug>` (the label name is
+  `POD_OWNER_LABEL`).
+- A pod with an owner is leased **only** accounts with the same owner slug,
+  fallback accounts included. An owned account is never leased to another
+  owner's pod or to an unowned pod — not by placement, rotation, `cswap use`,
+  or a lease restored from an annotation after a restart.
+- Every rule above runs inside the owner's accounts: the fallback guard
+  ("no primary available" means none of *this owner's*), spread, cooldowns,
+  rotation, and the move back off a fallback. An owner whose accounts are all
+  cooling, full or unhealthy waits (its pod's `account-healthy` turns
+  `"false"`) rather than borrowing anyone else's.
+- Pods without an owner share the accounts without an owner, as before.
+  `CSWAP_REQUIRE_OWNER=true` leases nothing to unowned pods (and withdraws
+  what they hold).
+- Changing either label takes effect at the next reconcile: a lease the pod's
+  owner may no longer hold is dropped and the pod is placed again.
+- The operator's `status` shows each account's owner; a pod's view does not.
+
 **Refresh** (`crates/controller/src/refresher.rs`)
 
 - The controller is the only process that refreshes tokens. It refreshes
@@ -145,6 +166,8 @@ refreshes it, and a local Claude Code refresh would spend the same token.
 |---|---|---|
 | `NAMESPACE` | service account's | |
 | `POD_SELECTOR` | `app=herdr-worker` | which pods get leases |
+| `POD_OWNER_LABEL` | `herdr.dev/owner-slug` | pod label naming its owner slug |
+| `CSWAP_REQUIRE_OWNER` (`--require-owner`) | `false` | lease nothing to pods without an owner |
 | `ACCOUNT_SELECTOR` | `cluster-swap.dev/account=true` | |
 | `CLUSTER_SWAP_TOKEN` | required with `shared` | the operator's bearer token (full access) |
 | `AUTH_MODE` (`--auth`) | `k8s` | `k8s`: pods by projected token + TokenReview; `shared`: the operator token only |

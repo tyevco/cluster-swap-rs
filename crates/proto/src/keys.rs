@@ -3,6 +3,14 @@
 /// Label selecting the Secrets that hold one Claude account each.
 pub const ACCOUNT_LABEL: &str = "cluster-swap.dev/account";
 
+/// Label on an account Secret: the owner slug whose pods alone may lease it.
+/// Absent: the shared pool of unowned pods.
+pub const ACCOUNT_OWNER_LABEL: &str = "cluster-swap.dev/owner-slug";
+
+/// Default label on a worker pod naming its owner slug (the controller's
+/// `--pod-owner-label`).
+pub const POD_OWNER_LABEL: &str = "herdr.dev/owner-slug";
+
 /// Secret annotations (set by people, except `COOLDOWN_UNTIL` and
 /// `LAST_ERROR`, which the controller writes).
 pub const SLOT_NAME: &str = "cluster-swap.dev/slot-name";

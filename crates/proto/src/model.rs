@@ -32,6 +32,10 @@ pub struct AccountStatus {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Owner slug (the Secret's `cluster-swap.dev/owner-slug` label): leased
+    /// only to that owner's pods. Shown in the operator's view only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// A pod's current assignment.
@@ -179,6 +183,7 @@ mod tests {
                 token_expires_at: None,
                 available: true,
                 last_error: None,
+                owner: None,
             }],
             leases: vec![],
             unassigned_pods: vec!["p".into()],
