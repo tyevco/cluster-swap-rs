@@ -55,8 +55,7 @@ pub struct Config {
     pub insecure_no_auth: bool,
 
     /// `max-pods` for a Secret that does not set it. 1 keeps one Claude Code
-    /// per account, the only arrangement in which no pod can spend another's
-    /// refresh token.
+    /// per account.
     #[arg(long, env = "DEFAULT_MAX_PODS", default_value_t = 1)]
     pub default_max_pods: u32,
 

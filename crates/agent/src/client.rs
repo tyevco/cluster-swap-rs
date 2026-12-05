@@ -3,10 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use cluster_swap_proto::{
-    ClusterStatus, ErrorBody, LeaseResponse, RotateRequest, SyncTokenRequest, SyncTokenResponse,
-    UseRequest,
-};
+use cluster_swap_proto::{ClusterStatus, ErrorBody, LeaseResponse, RotateRequest, UseRequest};
 use reqwest::{RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 
@@ -135,23 +132,6 @@ impl Client {
             })
             .send()
             .await?,
-        )
-        .await
-    }
-
-    pub async fn sync_token(
-        &self,
-        uuid: &str,
-        credentials_json: String,
-    ) -> Result<SyncTokenResponse> {
-        let rb = self.auth(
-            self.http
-                .post(format!("{}/v1/accounts/{uuid}/sync-token", self.base)),
-        )?;
-        Self::json(
-            rb.json(&SyncTokenRequest { credentials_json })
-                .send()
-                .await?,
         )
         .await
     }

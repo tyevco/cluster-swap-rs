@@ -5,7 +5,6 @@
 //!   (event name `lease`), sent at connect and on every change.
 //! - `POST /v1/pods/{pod}/rotate`: [`RotateRequest`] -> [`LeaseResponse`]
 //! - `POST /v1/pods/{pod}/use`: [`UseRequest`] -> [`LeaseResponse`]
-//! - `POST /v1/accounts/{uuid}/sync-token`: [`SyncTokenRequest`] -> [`SyncTokenResponse`]
 //! - `GET  /v1/status`: [`crate::ClusterStatus`]
 //!
 //! Errors are `{"error": "..."}` with a 4xx/5xx status ([`ErrorBody`]).
@@ -27,7 +26,8 @@ pub enum LeaseEvent {
         slot_name: String,
         account_uuid: String,
         is_fallback: bool,
-        /// Content of `.credentials.json`.
+        /// Content of `.credentials.json`, without `claudeAiOauth.refreshToken`:
+        /// only the controller refreshes.
         credentials_json: String,
         /// The `oauthAccount` object for the global config.
         oauth_account_json: String,
@@ -63,17 +63,6 @@ pub struct UseRequest {
 pub struct LeaseResponse {
     /// `None` when no account was available.
     pub lease: Option<PodLease>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncTokenRequest {
-    pub credentials_json: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncTokenResponse {
-    /// The controller took the token (it was newer than the stored one).
-    pub adopted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

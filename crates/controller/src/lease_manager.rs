@@ -433,7 +433,7 @@ impl LeaseManager {
             .collect())
     }
 
-    /// Replace an account's credential (after a refresh or an adopted sync).
+    /// Replace an account's credential (after a refresh).
     pub fn set_credentials(&mut self, uuid: &str, credentials_json: String) {
         if let Some(a) = self.accounts.get_mut(uuid) {
             a.token_expires_at = cluster_swap_proto::token_expires_at(&credentials_json);

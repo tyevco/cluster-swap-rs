@@ -29,7 +29,7 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
                  │ lease manager · cooldowns · fallback guard     │
                  │ single-writer OAuth refresh (T-30m)            │
                  └────────▲───────────────────────────────────────┘
-          SSE lease stream │  rotate / use / status / sync-token
+          SSE lease stream │  rotate / use / status
                  ┌────────┴────────┐
                  │  cswap-agent    │ (one per pod) → ~/.claude/.credentials.json
                  │  + cswap CLI    │                 ~/.claude.json  "oauthAccount"
@@ -67,9 +67,12 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
 - If the account's credential changes while a refresh is in flight (a
   re-login lands in the Secret), the refresh's result is discarded, success
   or failure.
-- If a pod's Claude Code refreshes on its own anyway, the agent sees the newer
-  token and posts it back. The controller adopts it if its `expiresAt` is
-  later.
+- **Pods never receive the refresh token.** The credential in a lease has
+  `claudeAiOauth.refreshToken` removed; Claude Code runs on the access token
+  alone, and the controller pushes the next one 30 minutes before the old
+  one expires. A pod's Claude Code therefore cannot refresh, and nothing a
+  pod sends can replace the controller's credential (the old
+  `sync-token` route is gone).
 
 **Who may call** (`crates/k8s-auth`, `crates/controller/src/server.rs`)
 
@@ -174,11 +177,14 @@ pod's account and the pool's counts. To rotate automatically when a session hits
 
 ## Caveats
 
-- **Sharing an account (`max-pods` > 1).** Pods on the same account share one
-  login. This is safe as long as only the controller refreshes, which holds
-  while it stays up and refreshes ahead of expiry. If a pod's Claude Code does
-  refresh, the other pods are left with a spent refresh token until the agent
-  syncs the new one (within about 5 seconds). The default of 1 avoids this.
+- **Sharing an account (`max-pods` > 1).** Pods on the same account share
+  one login. Since only the controller holds the refresh token, sharing no
+  longer risks a pod spending it; the default of 1 still keeps one Claude
+  Code per account's usage limits.
+- **Controller outages near expiry.** Pods hold only an access token. If
+  the controller is down from 30 minutes before a token expires until after
+  it expires, Claude Code in the pods on that account stops authenticating
+  until the controller is back and pushes a fresh token.
 - **Single replica.** The controller is the only refresher, so run exactly one
   (`replicas: 1`, `strategy: Recreate`). It doesn't use leader election.
 - **Unsaved refresh on restart.** If the controller restarts after a refresh

@@ -1,12 +1,13 @@
-//! The single-writer OAuth refresh, the periodic tick, and adoption of a
-//! token a pod refreshed on its own.
+//! The single-writer OAuth refresh and the periodic tick.
 //!
 //! Refresh tokens are single-use: a refresh returns a new one and spends the
 //! old. Two processes refreshing the same account therefore race, and the
 //! loser holds a dead token (`invalid_grant`). The controller avoids that by
 //! being the only refresher, and by refreshing `refresh_ahead_secs` before
 //! expiry, well before Claude Code's own 5-minute buffer, so a pod's Claude
-//! Code never sees a token due for refresh.
+//! Code never sees a token due for refresh. Pods never receive the refresh
+//! token at all ([`crate::state::State::event_for`] strips it), so no pod can
+//! refresh, spend or leak it.
 //!
 //! The refresh itself is `cswap_core::oauth::OAuthClient`'s (endpoint, client
 //! id, reply parsing and error classes as claude-swap maintains them). It is
@@ -23,7 +24,7 @@ use chrono::{DateTime, Duration, Utc};
 use cluster_swap_proto as proto;
 use cswap_core::oauth::{OAuthClient, REFRESH_TIMEOUT};
 
-use crate::state::{Effects, Shared, credentials_patch, last_error_patch, newer};
+use crate::state::{Effects, Shared, credentials_patch, last_error_patch};
 
 /// Refresh errors that a retry cannot fix; the account needs a new login.
 const PERMANENT_ERRORS: &[&str] = &["invalid_grant", "invalid_client", "no_refresh_token"];
@@ -166,45 +167,6 @@ pub fn apply_refresh(
         }
     }
     fx
-}
-
-/// Outcome of a pod pushing a token it refreshed itself.
-#[derive(Debug, PartialEq, Eq)]
-pub enum SyncOutcome {
-    Adopted,
-    /// The controller's copy is the same or newer.
-    Kept,
-    UnknownAccount,
-    Unusable,
-}
-
-/// Adopt a credential a pod's Claude Code refreshed on its own, when it is
-/// newer than ours (by `expiresAt`). Its refresh spent the token we hold, so
-/// the pod's copy is then the only live one and every pod on the account
-/// must get it.
-pub async fn sync_token(shared: &Arc<Shared>, uuid: &str, credentials: String) -> SyncOutcome {
-    if !proto::is_usable_credential(&credentials) {
-        return SyncOutcome::Unusable;
-    }
-    let fx = {
-        let mut st = shared.lock();
-        let Some(a) = st.leases.account(uuid).cloned() else {
-            return SyncOutcome::UnknownAccount;
-        };
-        let incoming = proto::token_expires_at(&credentials);
-        if a.credentials_json == credentials || !newer(incoming, a.token_expires_at) {
-            return SyncOutcome::Kept;
-        }
-        tracing::info!(slot = a.slot_name, "adopted a token refreshed inside a pod");
-        st.leases.set_credentials(uuid, credentials.clone());
-        let mut fx = Effects::default();
-        fx.wake.extend(st.leases.pods_on(uuid));
-        fx.secret_patches
-            .push((a.secret_name.clone(), credentials_patch(&credentials)));
-        fx
-    };
-    shared.publish(fx).await;
-    SyncOutcome::Adopted
 }
 
 #[cfg(test)]
