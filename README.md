@@ -149,6 +149,8 @@ kubectl apply -f deploy/controller.yaml
 # On a machine logged in to each account in turn (e.g. after `cswap switch N`):
 cswap export-k8s-secret --name claude-account-1 --namespace herdr --priority 10 | kubectl apply -f -
 cswap export-k8s-secret --name claude-fallback --namespace herdr --fallback | kubectl apply -f -
+# A teammate's own seat: leased only to pods labelled herdr.dev/owner-slug=<slug>.
+cswap export-k8s-secret --name claude-<slug>-1 --namespace herdr --owner <slug> | kubectl apply -f -
 ```
 
 To add the agent to your worker pods, see `deploy/worker-sidecar.yaml`: the

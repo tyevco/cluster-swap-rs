@@ -40,6 +40,26 @@ pub struct ExportArgs {
     pub fallback: bool,
     #[arg(long)]
     pub max_pods: Option<u32>,
+    /// Owner slug: lease this account only to pods labelled
+    /// `herdr.dev/owner-slug` with the same slug (a DNS label).
+    #[arg(long, value_parser = parse_owner)]
+    pub owner: Option<String>,
+}
+
+/// An owner slug must be a valid Kubernetes label value that is also a DNS
+/// label: lowercase alphanumerics and `-`, at most 63, alphanumeric ends.
+fn parse_owner(s: &str) -> Result<String, String> {
+    let ok = !s.is_empty()
+        && s.len() <= 63
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-');
+    if ok {
+        Ok(s.to_owned())
+    } else {
+        Err(format!("{s:?} is not a DNS label (a-z, 0-9, -)"))
+    }
 }
 
 pub fn run(args: &ExportArgs) -> Result<()> {
@@ -83,6 +103,13 @@ pub fn render(args: &ExportArgs, credentials: &str, oauth_account: &str) -> Stri
         "  labels:\n    {}: \"true\"\n",
         keys::ACCOUNT_LABEL
     ));
+    if let Some(o) = &args.owner {
+        y.push_str(&format!(
+            "    {}: {}\n",
+            keys::ACCOUNT_OWNER_LABEL,
+            quote(o)
+        ));
+    }
     y.push_str("  annotations:\n");
     y.push_str(&format!(
         "    {}: {}\n",
@@ -125,13 +152,33 @@ mod tests {
             priority: 10,
             fallback: true,
             max_pods: Some(2),
+            owner: None,
         };
         let y = render(&args, "{}", r#"{"accountUuid":"u"}"#);
+        assert!(!y.contains("owner-slug"));
         assert!(y.contains("name: \"claude-account-1\""));
         assert!(y.contains("cluster-swap.dev/account: \"true\""));
         assert!(y.contains("cluster-swap.dev/slot-name: \"claude-account-1\""));
         assert!(y.contains("cluster-swap.dev/is-fallback: \"true\""));
         assert!(y.contains("cluster-swap.dev/max-pods: \"2\""));
         assert!(y.contains("credentials.json: e30=\n"));
+
+        let owned = ExportArgs {
+            owner: Some("alice".into()),
+            ..args
+        };
+        let y = render(&owned, "{}", r#"{"accountUuid":"u"}"#);
+        assert!(
+            y.contains("  labels:\n    cluster-swap.dev/account: \"true\"\n    cluster-swap.dev/owner-slug: \"alice\"\n"),
+            "{y}"
+        );
+    }
+
+    #[test]
+    fn owner_must_be_a_dns_label() {
+        assert!(parse_owner("alice-2").is_ok());
+        for bad in ["", "Alice", "-a", "a-", "a.b", "a_b", &"a".repeat(64)] {
+            assert!(parse_owner(bad).is_err(), "{bad:?}");
+        }
     }
 }
