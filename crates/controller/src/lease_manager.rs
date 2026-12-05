@@ -17,7 +17,7 @@
 //!   each discovering the limit on its own.
 //! - **Pinned leases** (`cswap use`) survive rebalancing (except off a
 //!   fallback when a primary is free) and move only when their account stops
-//!   being usable.
+//!   being usable. A pin respects `max_pods` like any other lease.
 //!
 //! Every mutation returns the pods whose assignment changed, which the caller
 //! turns into annotation patches and SSE pushes.
@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use cluster_swap_proto::{AccountStatus, ClusterStatus, PodLease};
+use cluster_swap_proto::{AccountStatus, ClusterStatus, PodLease, PoolSummary};
 
 /// One account as the controller holds it (credentials included).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +80,8 @@ pub enum LeaseError {
     Cooling(String, DateTime<Utc>),
     #[error("slot {0:?} has an unhealthy token: {1}")]
     Unhealthy(String, String),
+    #[error("slot {0:?} is full ({1} of {1} pods)")]
+    Full(String, u32),
 }
 
 #[derive(Debug, Default)]
@@ -400,7 +402,7 @@ impl LeaseManager {
     }
 
     /// Pin a pod to a slot (`cswap use`). Refused when the slot is unknown,
-    /// cooling or unhealthy; `max_pods` is not enforced for a manual choice.
+    /// cooling, unhealthy, or already holds `max_pods` other pods.
     pub fn use_slot(
         &mut self,
         pod: &str,
@@ -420,6 +422,10 @@ impl LeaseManager {
             ));
         }
         let uuid = a.account_uuid.clone();
+        let mine = self.leases.get(pod).is_some_and(|l| l.account_uuid == uuid);
+        if !mine && self.load(&uuid) >= a.max_pods {
+            return Err(LeaseError::Full(slot.to_owned(), a.max_pods));
+        }
         self.pods.insert(pod.to_owned());
         Ok(self
             .set_lease(pod, Some(uuid), true, now)
@@ -491,9 +497,56 @@ impl LeaseManager {
         ClusterStatus {
             generated_at: now,
             fallback_active: leases.iter().any(|l| l.is_fallback),
+            pool: Some(self.pool(now)),
             accounts,
             leases,
             unassigned_pods,
+        }
+    }
+
+    /// Pool-wide counts, naming no account and no pod.
+    pub fn pool(&self, now: DateTime<Utc>) -> PoolSummary {
+        let leased = self
+            .pods
+            .iter()
+            .filter(|p| self.lease_of(p).is_some())
+            .count() as u32;
+        PoolSummary {
+            accounts: self.accounts.len() as u32,
+            available: self
+                .accounts
+                .values()
+                .filter(|a| self.available(a, now))
+                .count() as u32,
+            cooling: self.accounts.values().filter(|a| a.cooling(now)).count() as u32,
+            unhealthy: self.accounts.values().filter(|a| !a.token_healthy).count() as u32,
+            pods_leased: leased,
+            pods_waiting: self.pods.len() as u32 - leased,
+        }
+    }
+
+    /// What a worker pod may see: its own lease and account, and the pool's
+    /// counts. Other accounts' names, uuids and emails, and other pods,
+    /// stay with the operator's view ([`Self::status`]).
+    pub fn status_for_pod(&self, pod: &str, now: DateTime<Utc>) -> ClusterStatus {
+        let full = self.status(now);
+        let lease = self.lease_view(pod);
+        let mine = lease.as_ref().map(|l| l.account_uuid.clone());
+        ClusterStatus {
+            generated_at: now,
+            accounts: full
+                .accounts
+                .into_iter()
+                .filter(|a| Some(&a.account_uuid) == mine.as_ref())
+                .collect(),
+            unassigned_pods: if lease.is_none() && self.pods.contains(pod) {
+                vec![pod.to_owned()]
+            } else {
+                Vec::new()
+            },
+            leases: lease.into_iter().collect(),
+            fallback_active: full.fallback_active,
+            pool: full.pool,
         }
     }
 }
@@ -722,13 +775,24 @@ mod tests {
             m.use_slot("p2", "nope", t0()),
             Err(LeaseError::UnknownSlot("nope".into()))
         );
-        // Manual choice may exceed max_pods.
+        // A manual choice respects max_pods: a is p1's.
+        assert_eq!(
+            m.use_slot("p2", "a", t0()),
+            Err(LeaseError::Full("a".into(), 1))
+        );
+        assert_eq!(m.pods_on("uuid-a"), vec!["p1".to_string()]);
+        // Pinning the slot a pod already holds is fine.
+        m.use_slot("p1", "a", t0()).unwrap();
+        assert!(m.lease_view("p1").unwrap().pinned);
+        m.remove_pod("p1");
         m.use_slot("p2", "a", t0()).unwrap();
         assert!(m.lease_view("p2").unwrap().pinned);
-        assert_eq!(m.pods_on("uuid-a").len(), 2);
         // Pinned leases survive reconcile.
+        m.register_pod("p1");
         m.reconcile(t0());
         assert_eq!(slot_of(&m, "p2").as_deref(), Some("a"));
+        assert_eq!(slot_of(&m, "p1").as_deref(), Some("b"));
+        m.remove_pod("p1");
 
         m.cool("uuid-b", t0() + Duration::hours(1));
         assert!(matches!(
@@ -741,6 +805,43 @@ mod tests {
             m.use_slot("p1", "b", t0() + Duration::hours(2)),
             Err(LeaseError::Unhealthy(..))
         ));
+    }
+
+    #[test]
+    fn pod_view_shows_only_its_own_account() {
+        let mut a = acct("a", 10, false, 1);
+        a.email = Some("a@example.com".into());
+        let mut b = acct("b", 20, false, 1);
+        b.email = Some("b@example.com".into());
+        let mut m = mgr(
+            vec![a, b, acct("c", 30, false, 1)],
+            &["p1", "p2", "p3", "p4"],
+        );
+        m.cool("uuid-c", t0() + Duration::hours(1));
+        m.reconcile(t0());
+        let v = m.status_for_pod("p1", t0());
+        assert_eq!(v.accounts.len(), 1);
+        assert_eq!(v.accounts[0].slot_name, "a");
+        assert_eq!(v.leases.len(), 1);
+        assert!(v.unassigned_pods.is_empty());
+        let text = serde_json::to_string(&v).unwrap();
+        for other in ["uuid-b", "b@example.com", "uuid-c", "p2", "p3"] {
+            assert!(!text.contains(other), "{other} leaked: {text}");
+        }
+        assert_eq!(
+            v.pool,
+            Some(PoolSummary {
+                accounts: 3,
+                available: 0,
+                cooling: 1,
+                unhealthy: 0,
+                pods_leased: 2,
+                pods_waiting: 2,
+            })
+        );
+        let waiting = m.status_for_pod("p4", t0());
+        assert!(waiting.accounts.is_empty() && waiting.leases.is_empty());
+        assert_eq!(waiting.unassigned_pods, vec!["p4".to_string()]);
     }
 
     #[test]

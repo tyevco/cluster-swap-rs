@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 
 use clap::Parser;
+use cluster_k8s_auth::{AuthMode, DEFAULT_WORKER_SERVICE_ACCOUNT};
 
 #[derive(Debug, Clone, Parser)]
 #[command(name = "cluster-swap-controller", version, about)]
@@ -27,10 +28,27 @@ pub struct Config {
     #[arg(long, env = "LISTEN", default_value = "0.0.0.0:9488")]
     pub listen: SocketAddr,
 
-    /// Bearer token agents and the CLI must present. Required unless
-    /// --insecure-no-auth: the stream hands out live credentials.
+    /// The operator's bearer token: full access (every pod, the full
+    /// status). Never give it to a worker pod. Required with `--auth shared`
+    /// unless --insecure-no-auth; optional with `--auth k8s`.
     #[arg(long, env = "CLUSTER_SWAP_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
+
+    /// How callers authenticate: `k8s` (worker pods by their projected
+    /// ServiceAccount token, checked with TokenReview; the operator by
+    /// CLUSTER_SWAP_TOKEN) or `shared` (CLUSTER_SWAP_TOKEN only, every holder
+    /// is the operator).
+    #[arg(long = "auth", env = "AUTH_MODE", default_value = "k8s")]
+    pub auth_mode: AuthMode,
+
+    /// Audience worker tokens must be bound to.
+    #[arg(long, env = "TOKEN_AUDIENCE", default_value = "cluster-swap")]
+    pub token_audience: String,
+
+    /// The ServiceAccount worker pods run as (`ns:name` or the full
+    /// `system:serviceaccount:ns:name`).
+    #[arg(long, env = "WORKER_SERVICE_ACCOUNT", default_value = DEFAULT_WORKER_SERVICE_ACCOUNT)]
+    pub worker_service_account: String,
 
     /// Serve without authentication (local testing only).
     #[arg(long, env = "INSECURE_NO_AUTH")]
@@ -64,6 +82,13 @@ pub struct Config {
 
 impl Config {
     pub fn for_tests() -> Self {
-        Config::parse_from(["test", "--insecure-no-auth", "--namespace", "test"])
+        Config::parse_from([
+            "test",
+            "--insecure-no-auth",
+            "--auth",
+            "shared",
+            "--namespace",
+            "test",
+        ])
     }
 }

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
+use cluster_k8s_auth::Verifier;
 use cluster_swap_proto::{LeaseEvent, keys};
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::Api;
@@ -118,6 +119,8 @@ pub struct Effects {
 
 pub struct Shared {
     pub cfg: Config,
+    /// Who is calling: the operator, or a worker pod by its token.
+    pub auth: Verifier,
     pub namespace: String,
     state: Mutex<State>,
     pub wake: broadcast::Sender<Wake>,
@@ -126,10 +129,16 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(cfg: Config, namespace: String, kube: Option<kube::Client>) -> Arc<Self> {
+    pub fn new(
+        cfg: Config,
+        auth: Verifier,
+        namespace: String,
+        kube: Option<kube::Client>,
+    ) -> Arc<Self> {
         let (wake, _) = broadcast::channel(256);
         Arc::new(Shared {
             cfg,
+            auth,
             namespace,
             state: Mutex::new(State::default()),
             wake,
@@ -279,7 +288,12 @@ mod tests {
 
     #[test]
     fn settle_annotates_only_on_change() {
-        let shared = Shared::new(Config::for_tests(), "test".into(), None);
+        let shared = Shared::new(
+            Config::for_tests(),
+            Verifier::insecure(),
+            "test".into(),
+            None,
+        );
         let mut st = shared.lock();
         st.leases.upsert_account(acct("{}", None));
         st.watched_pods.insert("p1".into());

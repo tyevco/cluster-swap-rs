@@ -32,3 +32,37 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: cluster-swap-controller
+---
+# TokenReview: the controller checks each worker pod's projected token
+# (audience cluster-swap). Cluster-scoped by nature. herdr-deploy binds the
+# same ClusterRole to every service that verifies worker tokens.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: herdr-tokenreview
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cluster-swap-controller-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: cluster-swap-controller
+    namespace: herdr
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: herdr-tokenreview
+---
+# Worker pods run as this ServiceAccount; it needs no permissions. Its
+# projected tokens are the pods' identity to the controller.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: herdr-worker
+  namespace: herdr
+automountServiceAccountToken: false

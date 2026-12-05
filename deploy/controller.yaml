@@ -1,4 +1,5 @@
-# Bearer token shared by the controller and every agent. Generate one:
+# The operator's bearer token (full access; never give it to worker pods,
+# which authenticate with their projected ServiceAccount token). Generate:
 #   kubectl -n herdr create secret generic cluster-swap-auth \
 #     --from-literal=token="$(openssl rand -hex 32)"
 # (It deliberately lacks the cluster-swap.dev/account label.)
@@ -42,6 +43,9 @@ spec:
                 secretKeyRef:
                   name: cluster-swap-auth
                   key: token
+            # k8s (default): worker pods by projected token + TokenReview.
+            - name: AUTH_MODE
+              value: k8s
             - name: RUST_LOG
               value: info,kube=warn
           ports:

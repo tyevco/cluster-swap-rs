@@ -56,6 +56,23 @@ pub struct ClusterStatus {
     pub unassigned_pods: Vec<String>,
     /// At least one pod is on a fallback account.
     pub fallback_active: bool,
+    /// Pool-wide counts. A worker pod's view of `status` carries only its own
+    /// account and lease, and these counts for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<PoolSummary>,
+}
+
+/// Aggregate health of the pool: counts only, no account or pod names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolSummary {
+    pub accounts: u32,
+    /// Eligible for a new lease right now.
+    pub available: u32,
+    pub cooling: u32,
+    pub unhealthy: u32,
+    pub pods_leased: u32,
+    /// Pods waiting for an account.
+    pub pods_waiting: u32,
 }
 
 /// `accountUuid` of an `oauthAccount` object, when present and non-empty.
@@ -140,6 +157,7 @@ mod tests {
             leases: vec![],
             unassigned_pods: vec!["p".into()],
             fallback_active: false,
+            pool: None,
         };
         let text = serde_json::to_string(&s).unwrap();
         assert!(!text.contains("email"));

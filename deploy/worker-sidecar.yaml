@@ -3,6 +3,11 @@
 # reads (~/.claude/.credentials.json and ~/.claude.json), run as the same
 # user, and know its pod name.
 #
+# Identity: the pod runs as the herdr-worker ServiceAccount (deploy/rbac.yaml)
+# and gets a projected token with audience cluster-swap; the kubelet rotates
+# the file and the agent and CLI re-read it on every request. Never mount the
+# operator's cluster-swap-auth token here.
+#
 # Native sidecar (restartPolicy: Always on an init container, K8s >= 1.29):
 # it starts before the main container and the first lease is written before
 # Claude Code launches.
@@ -12,12 +17,21 @@ spec:
       labels:
         app: herdr-worker            # must match the controller's POD_SELECTOR
     spec:
+      serviceAccountName: herdr-worker
+      automountServiceAccountToken: false
       securityContext:
         runAsUser: 1000              # the same user as Claude Code
         fsGroup: 1000
       volumes:
         - name: home
           emptyDir: {}               # or the PVC the worker already uses for $HOME
+        - name: cluster-swap-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: cluster-swap
+                  expirationSeconds: 3600
+                  path: token
       initContainers:
         - name: cswap-agent
           image: ghcr.io/tyevco/cluster-swap-rs:latest
@@ -32,14 +46,14 @@ spec:
                   fieldPath: metadata.name
             - name: CLUSTER_SWAP_URL
               value: http://cluster-swap-controller:9488
-            - name: CLUSTER_SWAP_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: cluster-swap-auth
-                  key: token
+            - name: CLUSTER_SWAP_TOKEN_FILE
+              value: /var/run/secrets/herdr/cluster-swap/token
           volumeMounts:
             - name: home
               mountPath: /home/worker
+            - name: cluster-swap-token
+              mountPath: /var/run/secrets/herdr/cluster-swap
+              readOnly: true
           resources:
             requests:
               cpu: 5m
@@ -59,11 +73,11 @@ spec:
                   fieldPath: metadata.name
             - name: CLUSTER_SWAP_URL
               value: http://cluster-swap-controller:9488
-            - name: CLUSTER_SWAP_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: cluster-swap-auth
-                  key: token
+            - name: CLUSTER_SWAP_TOKEN_FILE
+              value: /var/run/secrets/herdr/cluster-swap/token
           volumeMounts:
             - name: home
               mountPath: /home/worker
+            - name: cluster-swap-token
+              mountPath: /var/run/secrets/herdr/cluster-swap
+              readOnly: true

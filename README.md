@@ -61,6 +61,27 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
   token and posts it back. The controller adopts it if its `expiresAt` is
   later.
 
+**Who may call** (`crates/k8s-auth`, `crates/controller/src/server.rs`)
+
+- Each worker pod runs as the `herdr-worker` ServiceAccount and presents a
+  projected token whose audience is `cluster-swap`
+  (`/var/run/secrets/herdr/cluster-swap/token`, re-read on every request).
+  The controller checks it with a `TokenReview` and takes the caller's pod
+  name from the token. Verdicts are cached for a minute, keyed by the
+  token's SHA-256.
+- A pod acts only for itself. A different pod name in the path or in
+  `?pod=` gets `403`. A pod streams only while the pod watcher knows it (it
+  matches `POD_SELECTOR`), and holds at most 4 streams at once.
+- `cswap use` respects `max-pods` like any other lease.
+- `status` for a pod shows its own lease and account and pool-wide counts
+  (`pool`), not other accounts or pods.
+- The shared `CLUSTER_SWAP_TOKEN` is the **operator** credential: full
+  access to every pod and the full status. Use it from the control plane
+  (`kubectl port-forward`, or `kubectl exec` into the controller); never
+  give it to a worker pod.
+- `--auth shared` accepts only the shared token, and every holder is the
+  operator (tests and local runs).
+
 **Writes** (`crates/agent/src/writer.rs`)
 
 - The agent takes Claude Code's credential lock and config lock, then writes
@@ -84,6 +105,7 @@ whose `account-healthy` is `"false"`.
 ```sh
 kubectl create namespace herdr
 kubectl apply -f deploy/rbac.yaml
+# The operator token: for you, never for worker pods.
 kubectl -n herdr create secret generic cluster-swap-auth --from-literal=token="$(openssl rand -hex 32)"
 kubectl apply -f deploy/controller.yaml
 
@@ -92,8 +114,11 @@ cswap export-k8s-secret --name claude-account-1 --namespace herdr --priority 10 
 cswap export-k8s-secret --name claude-fallback --namespace herdr --fallback | kubectl apply -f -
 ```
 
-To add the agent to your worker pods, see `deploy/worker-sidecar.yaml`. For
-the Secret format, see `deploy/secret-example.yaml`.
+To add the agent to your worker pods, see `deploy/worker-sidecar.yaml`: the
+pods run as the `herdr-worker` ServiceAccount and mount a projected token
+with audience `cluster-swap`. The controller's ServiceAccount needs `create`
+on `tokenreviews` (the `herdr-tokenreview` ClusterRole in
+`deploy/rbac.yaml`). For the Secret format, see `deploy/secret-example.yaml`.
 
 **After you export an account, stop using it locally.** The controller now
 refreshes it, and a local Claude Code refresh would spend the same token.
@@ -105,7 +130,10 @@ refreshes it, and a local Claude Code refresh would spend the same token.
 | `NAMESPACE` | service account's | |
 | `POD_SELECTOR` | `app=herdr-worker` | which pods get leases |
 | `ACCOUNT_SELECTOR` | `cluster-swap.dev/account=true` | |
-| `CLUSTER_SWAP_TOKEN` | required | bearer token |
+| `CLUSTER_SWAP_TOKEN` | required with `shared` | the operator's bearer token (full access) |
+| `AUTH_MODE` (`--auth`) | `k8s` | `k8s`: pods by projected token + TokenReview; `shared`: the operator token only |
+| `TOKEN_AUDIENCE` | `cluster-swap` | audience worker tokens must carry |
+| `WORKER_SERVICE_ACCOUNT` | `system:serviceaccount:herdr:herdr-worker` | the only ServiceAccount accepted as a pod |
 | `DEFAULT_MAX_PODS` | `1` | for Secrets without `max-pods` |
 | `DEFAULT_COOLDOWN_SECS` | `3600` | when a report has no reset time |
 | `REFRESH_AHEAD_SECS` | `1800` | |
@@ -120,8 +148,11 @@ cswap use acct-primary-2              # pin this pod to a slot
 cswap report-limit [--reset-at TS]    # cool the current account cluster-wide and move
 ```
 
-The CLI reads `CLUSTER_SWAP_URL`, `CLUSTER_SWAP_TOKEN` and `POD_NAME` (falling
-back to `HOSTNAME`). To rotate automatically when a session hits a limit, call
+The CLI reads `CLUSTER_SWAP_URL`, `CLUSTER_SWAP_TOKEN_FILE` (the pod's
+projected token, re-read on every request; wins over the next one),
+`CLUSTER_SWAP_TOKEN` (the operator's token, outside worker pods) and
+`POD_NAME` (falling back to `HOSTNAME`). In a pod, `status` shows only this
+pod's account and the pool's counts. To rotate automatically when a session hits a limit, call
 `cswap report-limit` from a Claude Code hook or from herdr-agent.
 
 ## Caveats
@@ -140,6 +171,9 @@ back to `HOSTNAME`). To rotate automatically when a session hits a limit, call
 - **Plain HTTP.** Traffic inside the cluster is plain HTTP with a bearer token.
   Add a NetworkPolicy, or a service mesh for TLS, if pods share the cluster
   with untrusted workloads.
+- **A pod can still reach accounts with room.** `cswap next` and `cswap use`
+  are the point of the CLI, so a pod can move itself onto any account with a
+  free slot and receive its credential.
 - **`status --json` format.** This is cluster-swap's own schema (`ClusterStatus`
   in `crates/proto`), not claude-swap's `list --json` contract.
 

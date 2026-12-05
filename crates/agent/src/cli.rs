@@ -7,7 +7,7 @@ use cluster_swap_proto::{
     ClusterStatus, LeaseResponse, REASON_MANUAL, REASON_RATE_LIMIT, RotateRequest,
 };
 
-use crate::client::Client;
+use crate::client::{Client, Token};
 use crate::{daemon, export};
 
 #[derive(Debug, Parser)]
@@ -26,7 +26,8 @@ pub struct Cli {
     )]
     pub url: String,
 
-    /// Bearer token for the controller.
+    /// Bearer token for the controller (the operator's; tests). In a worker
+    /// pod use --token-file instead.
     #[arg(
         long,
         env = "CLUSTER_SWAP_TOKEN",
@@ -34,6 +35,11 @@ pub struct Cli {
         global = true
     )]
     pub token: Option<String>,
+
+    /// File holding the pod's projected ServiceAccount token (audience
+    /// `cluster-swap`), re-read on every request. Wins over --token.
+    #[arg(long, env = "CLUSTER_SWAP_TOKEN_FILE", global = true)]
+    pub token_file: Option<std::path::PathBuf>,
 
     /// This pod's name (defaults to $POD_NAME, then $HOSTNAME).
     #[arg(long, global = true)]
@@ -80,7 +86,10 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Command::ExportK8sSecret(args) = &cli.command {
         return export::run(args);
     }
-    let client = Client::new(&cli.url, cli.token.clone())?;
+    let client = Client::new(
+        &cli.url,
+        Token::from_options(cli.token_file.clone(), cli.token.clone()),
+    )?;
     match &cli.command {
         Command::Daemon => daemon::run(client, pod_name(&cli)?).await,
         Command::Status { json } => {
@@ -193,6 +202,13 @@ pub fn render_status(s: &ClusterStatus, pod: Option<&str>) -> String {
     if s.fallback_active {
         let _ = writeln!(out, "\nfallback accounts in use");
     }
+    if let Some(p) = &s.pool {
+        let _ = writeln!(
+            out,
+            "\npool: {} accounts ({} available, {} cooling, {} unhealthy); {} pods leased, {} waiting",
+            p.accounts, p.available, p.cooling, p.unhealthy, p.pods_leased, p.pods_waiting
+        );
+    }
     out
 }
 
@@ -232,6 +248,7 @@ mod tests {
             }],
             unassigned_pods: vec![],
             fallback_active: true,
+            pool: None,
         };
         let out = render_status(&s, Some("p1"));
         let fb_line = out.lines().find(|l| l.contains(" fb ")).unwrap();
