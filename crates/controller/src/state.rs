@@ -121,14 +121,17 @@ impl State {
         self.leases.upsert_account(incoming)
     }
 
-    /// The event a pod's agent should act on now.
+    /// The event a pod's agent should act on now. Its credential carries no
+    /// refresh token.
     pub fn event_for(&self, pod: &str) -> LeaseEvent {
         match self.leases.lease_of(pod) {
             Some(a) => LeaseEvent::Assigned {
                 slot_name: a.slot_name.clone(),
                 account_uuid: a.account_uuid.clone(),
                 is_fallback: a.is_fallback,
-                credentials_json: a.credentials_json.clone(),
+                // The controller is the only refresher: a pod gets the access
+                // token, never the refresh token.
+                credentials_json: cluster_swap_proto::without_refresh_token(&a.credentials_json),
                 oauth_account_json: a.oauth_account_json.clone(),
             },
             None => LeaseEvent::Unassigned {

@@ -14,13 +14,12 @@ use chrono::{Duration, Utc};
 use cluster_k8s_auth::{AuthError, Caller, valid_pod_name};
 use cluster_swap_proto::{
     ClusterStatus, ErrorBody, LEASE_EVENT, LeaseEvent, LeaseResponse, REASON_MANUAL, RotateRequest,
-    SyncTokenRequest, SyncTokenResponse, UseRequest,
+    UseRequest,
 };
 use futures::Stream;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::refresher::{SyncOutcome, sync_token};
 use crate::state::{Shared, cooldown_patch};
 
 type AppState = Arc<Shared>;
@@ -35,7 +34,6 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/pods/{pod}/rotate", post(rotate))
         .route("/v1/pods/{pod}/use", post(use_slot))
-        .route("/v1/accounts/{uuid}/sync-token", post(sync))
         .layer(middleware::from_fn_with_state(shared.clone(), auth));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -329,37 +327,6 @@ async fn use_slot(
     }
 }
 
-async fn sync(
-    State(shared): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    Path(uuid): Path<String>,
-    Json(req): Json<SyncTokenRequest>,
-) -> Response {
-    if let Caller::Pod(pod) = &caller {
-        let leasing = shared
-            .lock()
-            .leases
-            .lease_of(pod)
-            .is_some_and(|a| a.account_uuid == uuid);
-        if !leasing {
-            tracing::warn!(
-                pod,
-                "refused a token sync for an account the pod does not lease"
-            );
-            return error(
-                StatusCode::FORBIDDEN,
-                "this pod does not lease that account",
-            );
-        }
-    }
-    match sync_token(&shared, &uuid, req.credentials_json).await {
-        SyncOutcome::Adopted => Json(SyncTokenResponse { adopted: true }).into_response(),
-        SyncOutcome::Kept => Json(SyncTokenResponse { adopted: false }).into_response(),
-        SyncOutcome::UnknownAccount => error(StatusCode::NOT_FOUND, "unknown account"),
-        SyncOutcome::Unusable => error(StatusCode::BAD_REQUEST, "credential has no access token"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,54 +496,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_token_adopts_only_newer() {
-        let shared = shared_with(None);
-        let app = router(shared.clone());
-        let older = r#"{"credentials_json":"{\"claudeAiOauth\":{\"accessToken\":\"x\",\"expiresAt\":1800000000000}}"}"#;
-        let (s, body) = call(
-            &app,
-            "POST",
-            "/v1/accounts/u-a/sync-token",
-            Some(older),
-            None,
-        )
-        .await;
-        assert_eq!(s, StatusCode::OK);
-        assert!(body.contains("false"));
-        let newer = r#"{"credentials_json":"{\"claudeAiOauth\":{\"accessToken\":\"y\",\"expiresAt\":1950000000000}}"}"#;
-        let (_, body) = call(
-            &app,
-            "POST",
-            "/v1/accounts/u-a/sync-token",
-            Some(newer),
-            None,
-        )
-        .await;
-        assert!(body.contains("true"));
-        assert!(
-            shared
-                .lock()
-                .leases
-                .account("u-a")
-                .unwrap()
-                .credentials_json
-                .contains("\"y\"")
-        );
-        assert_eq!(
-            call(
-                &app,
-                "POST",
-                "/v1/accounts/nope/sync-token",
-                Some(newer),
-                None
-            )
-            .await
-            .0,
-            StatusCode::NOT_FOUND
-        );
-    }
-
-    #[tokio::test]
     async fn stream_sends_current_lease_first() {
         use futures::StreamExt;
         let shared = shared_with(None);
@@ -592,6 +511,11 @@ mod tests {
         let text = String::from_utf8(chunk.to_vec()).unwrap();
         assert!(text.contains("event: lease"), "{text}");
         assert!(text.contains(r#""type":"assigned""#), "{text}");
+        assert!(text.contains(r#"\"accessToken\":\"t-"#), "{text}");
+        assert!(
+            !text.contains("refreshToken"),
+            "a pod never receives the refresh token: {text}"
+        );
         assert_eq!(shared.lock().connected.get("p9"), Some(&1));
         drop(body);
         assert_eq!(shared.lock().connected.get("p9"), None);
@@ -615,6 +539,31 @@ mod tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         (status, Some(resp.into_body()))
+    }
+
+    #[tokio::test]
+    async fn sync_token_is_gone() {
+        let shared = shared_with(None);
+        let app = router(shared.clone());
+        let newer = r#"{"credentials_json":"{\"claudeAiOauth\":{\"accessToken\":\"y\",\"expiresAt\":1950000000000}}"}"#;
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/accounts/u-a/sync-token",
+            Some(newer),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert!(
+            !shared
+                .lock()
+                .leases
+                .account("u-a")
+                .unwrap()
+                .credentials_json
+                .contains("\"y\"")
+        );
     }
 
     #[tokio::test]
@@ -771,39 +720,6 @@ mod tests {
         let st: ClusterStatus = serde_json::from_str(&body).unwrap();
         assert_eq!(st.accounts.len(), 3);
         assert_eq!(st.leases.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_pod_syncs_only_the_account_it_leases() {
-        let shared = shared_k8s();
-        shared.reconcile_now().await;
-        let app = router(shared.clone());
-        let theirs = shared
-            .lock()
-            .leases
-            .lease_of("p2")
-            .unwrap()
-            .account_uuid
-            .clone();
-        let newer = r#"{"credentials_json":"{\"claudeAiOauth\":{\"accessToken\":\"y\",\"expiresAt\":1950000000000}}"}"#;
-        let (s, _) = call(
-            &app,
-            "POST",
-            &format!("/v1/accounts/{theirs}/sync-token"),
-            Some(newer),
-            Some("pod:p1"),
-        )
-        .await;
-        assert_eq!(s, StatusCode::FORBIDDEN);
-        assert!(
-            !shared
-                .lock()
-                .leases
-                .account(&theirs)
-                .unwrap()
-                .credentials_json
-                .contains("\"y\"")
-        );
     }
 
     #[tokio::test]

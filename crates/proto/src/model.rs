@@ -110,6 +110,21 @@ pub fn is_usable_credential(credentials_json: &str) -> bool {
         .is_some_and(|t| !t.is_empty())
 }
 
+/// A credential as a pod receives it: `claudeAiOauth.refreshToken` (and its
+/// expiry) removed, everything else kept. Claude Code runs on the access
+/// token alone; the controller pushes a fresh one before it expires.
+pub fn without_refresh_token(credentials_json: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(credentials_json) else {
+        // Never pass through what cannot be inspected.
+        return "{}".into();
+    };
+    if let Some(o) = v.get_mut("claudeAiOauth").and_then(Value::as_object_mut) {
+        o.remove("refreshToken");
+        o.remove("refreshTokenExpiresAt");
+    }
+    v.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +137,17 @@ mod tests {
         assert_eq!(account_uuid(r#"{"accountUuid":""}"#), None);
         assert_eq!(account_uuid("not json"), None);
         assert_eq!(account_uuid("{}"), None);
+    }
+
+    #[test]
+    fn refresh_token_is_stripped() {
+        let c = r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","refreshTokenExpiresAt":1,"expiresAt":5,"scopes":["user:inference"]},"mcpOAuth":{"x":1}}"#;
+        let out = without_refresh_token(c);
+        assert!(!out.contains("refresh"), "{out}");
+        assert!(is_usable_credential(&out));
+        assert_eq!(token_expires_at(&out), token_expires_at(c));
+        assert!(out.contains("mcpOAuth") && out.contains("user:inference"));
+        assert_eq!(without_refresh_token("not json"), "{}");
     }
 
     #[test]
