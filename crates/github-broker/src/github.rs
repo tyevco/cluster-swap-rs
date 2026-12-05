@@ -166,9 +166,23 @@ impl App {
             .call(self.http.get(format!("{}/app", self.api)))
             .await?;
         let bot = format!("{}[bot]", app.slug);
-        let user: User = self
-            .call(self.http.get(format!("{}/users/{bot}", self.api)))
+        // A public endpoint, and it refuses an app JWT ("Bad credentials"):
+        // ask without credentials. Done once, so the anonymous rate limit
+        // doesn't matter.
+        let resp = self
+            .http
+            .get(format!("{}/users/{bot}", self.api))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
             .await?;
+        if !resp.status().is_success() {
+            return Err(BrokerError::Upstream(format!(
+                "looking up {bot}: {}",
+                resp.status()
+            )));
+        }
+        let user: User = resp.json().await?;
         let id = Identity {
             email: format!("{}+{bot}@users.noreply.github.com", user.id),
             name: bot,

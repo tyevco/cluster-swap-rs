@@ -51,7 +51,10 @@ async fn fake_github() -> (String, Arc<Fake>) {
         .route(
             "/users/{login}",
             get(|h: HeaderMap, Path(login): Path<String>| async move {
-                check_jwt(&h)?;
+                // Like GitHub: an app JWT is only good on /app endpoints.
+                if h.contains_key("authorization") {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
                 if login == "herdr-agents[bot]" {
                     Ok(Json(json!({"id": 98765, "login": login})))
                 } else {
