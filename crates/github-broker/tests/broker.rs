@@ -74,7 +74,7 @@ async fn fake_github() -> (String, Arc<Fake>) {
                 f.listed.fetch_add(1, Ordering::SeqCst);
                 check_jwt(&h).map(|_| {
                     Json(json!([
-                        {"id": 1, "account": {"login": "GKS-Tools"}},
+                        {"id": 1, "account": {"login": "GKS-Tools"}, "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}},
                         {"id": 2, "account": {"login": "tyevco"}}
                     ]))
                 })
@@ -358,4 +358,22 @@ async fn unknown_owners_do_not_hammer_github() {
     let (st, _) = fetch(&format!("{b}/v1/github/token?owner=tyevco")).await;
     assert_eq!(st, 200);
     assert_eq!(fake.listed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn tokens_ask_only_for_permissions_the_installation_has() {
+    let (api, fake) = fake_github().await;
+    let b = broker_k8s(&api).await;
+    let (st, v) = fetch_as(
+        &format!("{b}/v1/github/token?repo=gks-tools/cluster-swap-rs"),
+        "pod:herdr-worker-0",
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    let bodies = fake.bodies.lock().unwrap();
+    // GKS-Tools was installed without Issues: GitHub would refuse it.
+    assert_eq!(
+        bodies.last().unwrap()["permissions"],
+        json!({"contents": "write", "pull_requests": "write", "metadata": "read"})
+    );
 }

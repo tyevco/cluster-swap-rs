@@ -84,6 +84,7 @@ impl IntoResponse for ApiError {
             | BrokerError::RepoNotAccessible(..) => StatusCode::NOT_FOUND,
             BrokerError::Ambiguous(_) | BrokerError::BadRequest(_) => StatusCode::BAD_REQUEST,
             BrokerError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            BrokerError::NoPermissions(_) => StatusCode::FORBIDDEN,
         };
         if status == StatusCode::BAD_GATEWAY {
             tracing::warn!("{}", self.0);

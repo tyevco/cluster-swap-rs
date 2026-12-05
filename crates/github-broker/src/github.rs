@@ -55,6 +55,10 @@ pub enum BrokerError {
     BadRequest(String),
     #[error("GitHub: {0}")]
     Upstream(String),
+    #[error(
+        "the GitHub App's installation on {0} has none of the permissions tokens are minted with"
+    )]
+    NoPermissions(String),
 }
 
 impl From<reqwest::Error> for BrokerError {
@@ -169,6 +173,8 @@ type Key = (u64, Option<String>);
 struct State {
     /// lowercased account login -> (installation id, login as GitHub spells it)
     installations: HashMap<String, (u64, String)>,
+    /// installation id -> the permissions it was granted (from the listing)
+    granted: HashMap<u64, Value>,
     /// When installations were last listed (or tried).
     listed_at: Option<Instant>,
     /// Owners found not installed, by lowercased login.
@@ -189,6 +195,8 @@ struct Claims {
 struct Installation {
     id: u64,
     account: Account,
+    #[serde(default)]
+    permissions: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -342,6 +350,7 @@ impl App {
         }
         self.lock().listed_at = Some(Instant::now());
         let mut fresh = HashMap::new();
+        let mut granted = HashMap::new();
         for page in 1.. {
             let batch: Vec<Installation> = self
                 .call(
@@ -352,6 +361,9 @@ impl App {
                 .await?;
             let done = batch.len() < 100;
             for i in batch {
+                if let Some(p) = i.permissions {
+                    granted.insert(i.id, p);
+                }
                 fresh.insert(i.account.login.to_lowercase(), (i.id, i.account.login));
             }
             if done {
@@ -360,6 +372,7 @@ impl App {
         }
         let mut st = self.lock();
         st.installations = fresh;
+        st.granted = granted;
         st.misses.clear();
         Ok(())
     }
@@ -443,7 +456,18 @@ impl App {
         if let Some(t) = self.fresh_cached(&key) {
             return Ok(t);
         }
-        let mut body = json!({ "permissions": self.permissions });
+        // Ask only for what this installation was granted: GitHub refuses the
+        // whole request (422) when one permission is missing, e.g. an App
+        // created without Issues.
+        let granted = self.lock().granted.get(&id).cloned();
+        let permissions = match &granted {
+            Some(g) => narrow(&self.permissions, g),
+            None => self.permissions.clone(),
+        };
+        if permissions.as_object().is_some_and(|m| m.is_empty()) {
+            return Err(BrokerError::NoPermissions(login));
+        }
+        let mut body = json!({ "permissions": permissions });
         if let Some(repo) = &want.repo {
             body["repositories"] = json!([repo]);
         }
@@ -454,10 +478,17 @@ impl App {
                     .json(&body),
             )
             .await?;
-        // GitHub answers 422 for a repository the installation cannot reach.
+        // GitHub answers 422 for a repository the installation cannot reach
+        // (and for permissions it lacks, which the narrowing above avoids
+        // unless the listing is stale: that one is passed on as it is).
         if let Some(repo) = &want.repo
             && matches!(resp.status().as_u16(), 404 | 422)
         {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if text.contains("permissions") {
+                return Err(BrokerError::Upstream(format!("{status}: {text}")));
+            }
             return Err(BrokerError::RepoNotAccessible(login, repo.clone()));
         }
         let fresh: AccessToken = Self::decode(resp).await?;
@@ -485,6 +516,28 @@ impl App {
         st.tokens.insert(key, t.clone());
         Ok(t)
     }
+}
+
+/// `wanted` cut down to what `granted` allows: a permission the installation
+/// lacks is dropped, and `write` becomes `read` where only read was granted.
+pub fn narrow(wanted: &Value, granted: &Value) -> Value {
+    let rank = |v: &Value| match v.as_str() {
+        Some("read") => 1,
+        Some("write") | Some("admin") => 2,
+        _ => 0,
+    };
+    let mut out = serde_json::Map::new();
+    if let (Some(w), Some(g)) = (wanted.as_object(), granted.as_object()) {
+        for (k, v) in w {
+            let have = g.get(k).map(rank).unwrap_or(0);
+            match rank(v).min(have) {
+                1 => out.insert(k.clone(), json!("read")),
+                2 => out.insert(k.clone(), json!("write")),
+                _ => None,
+            };
+        }
+    }
+    Value::Object(out)
 }
 
 #[cfg(test)]
@@ -521,6 +574,16 @@ mod tests {
                 "{o:?} {r:?}"
             );
         }
+    }
+
+    #[test]
+    fn asks_only_for_what_the_installation_was_granted() {
+        let granted = json!({"contents": "write", "pull_requests": "read", "metadata": "read", "checks": "write"});
+        assert_eq!(
+            narrow(&default_permissions(), &granted),
+            json!({"contents": "write", "pull_requests": "read", "metadata": "read"})
+        );
+        assert_eq!(narrow(&default_permissions(), &json!({})), json!({}));
     }
 
     #[test]
