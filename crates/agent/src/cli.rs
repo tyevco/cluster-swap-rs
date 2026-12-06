@@ -91,7 +91,18 @@ pub async fn run(cli: Cli) -> Result<()> {
         Token::from_options(cli.token_file.clone(), cli.token.clone()),
     )?;
     match &cli.command {
-        Command::Daemon => daemon::run(client, pod_name(&cli)?).await,
+        Command::Daemon => {
+            let pod = pod_name(&cli)?;
+            // A credential write runs on a blocking thread and is an atomic
+            // rename, so stopping mid-event leaves either file, never half.
+            tokio::select! {
+                r = daemon::run(client, pod) => r,
+                () = crate::shutdown_signal() => {
+                    tracing::info!("shutting down");
+                    Ok(())
+                }
+            }
+        }
         Command::Status { json } => {
             let status = client.status().await?;
             let pod = pod_name(&cli).ok();
