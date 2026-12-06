@@ -6,6 +6,7 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use cluster_github_broker::github::{App, default_permissions};
 use cluster_github_broker::server::{AppState, router};
+use cluster_github_broker::shutdown;
 use cluster_k8s_auth::{AuthMode, DEFAULT_WORKER_SERVICE_ACCOUNT, KubeReviewer, Verifier};
 
 #[derive(Parser)]
@@ -94,6 +95,6 @@ async fn main() -> anyhow::Result<()> {
         audience = cfg.token_audience,
         "listening"
     );
-    axum::serve(listener, router(state)).await?;
+    shutdown::serve(listener, router(state), shutdown::signal(), shutdown::DRAIN).await?;
     Ok(())
 }

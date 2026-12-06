@@ -6,10 +6,12 @@
 //! - [`k8s_store`]: Secret and pod watchers.
 //! - [`refresher`]: the refresh tick and token adoption.
 //! - [`server`]: the HTTP + SSE API.
+//! - [`shutdown`]: SIGTERM / Ctrl-C and a bounded drain.
 
 pub mod config;
 pub mod k8s_store;
 pub mod lease_manager;
 pub mod refresher;
 pub mod server;
+pub mod shutdown;
 pub mod state;

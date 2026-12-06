@@ -72,23 +72,14 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {listen}"))?;
     tracing::info!(%listen, "serving");
-    axum::serve(listener, server::router(shared))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    // Agents hold their lease streams open forever, so a graceful shutdown
+    // alone would wait out the pod's whole grace period: cap the drain.
+    cluster_swap_controller::shutdown::serve(
+        listener,
+        server::router(shared),
+        cluster_swap_controller::shutdown::signal(),
+        cluster_swap_controller::shutdown::DRAIN,
+    )
+    .await?;
     Ok(())
-}
-
-async fn shutdown() {
-    #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("shutting down");
 }
