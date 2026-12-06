@@ -14,3 +14,9 @@ cluster-k8s-auth = { path = "crates/k8s-auth" }
 # Claude Code's credential paths, its proper-lockfile lock protocol, atomic
 # publish and the OAuth refresh, all verified against Claude Code builds there.
 cswap-core = { git = "https://github.com/tyevco/claude-swap-rs", rev = "dbb20a3356592b8baaf97784ab145b40b599d8f2" }
+
+[profile.release]
+# Symbols are ~25% of each binary and nothing in the images reads them
+# (panics still print their message and location). Thin LTO was measured
+# too: no smaller, and the build took 40% longer.
+strip = true
