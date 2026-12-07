@@ -31,6 +31,15 @@ pub struct Config {
     #[arg(long, env = "POD_OWNER_LABEL", default_value = cluster_swap_proto::keys::POD_OWNER_LABEL)]
     pub pod_owner_label: String,
 
+    /// Pod label naming the lane 2 pool a pod belongs to (herdr-deploy's
+    /// `herdr.dev/pool`). A pool pod's owner is `pool.<pool>` (a `.` no
+    /// person's slug has), whatever its owner label says: it is leased only
+    /// accounts whose Secret carries `cluster-swap.dev/owner-slug:
+    /// pool.<pool>`, and those go to no other pod. Empty: pools are not
+    /// told apart (their pods must then be kept out by --pod-selector).
+    #[arg(long, env = "POD_POOL_LABEL", default_value = cluster_swap_proto::keys::POD_POOL_LABEL)]
+    pub pod_pool_label: String,
+
     /// Lease nothing to pods without an owner label (every pod must belong
     /// to an owner).
     #[arg(long, env = "CSWAP_REQUIRE_OWNER")]
@@ -56,8 +65,10 @@ pub struct Config {
     #[arg(long, env = "TOKEN_AUDIENCE", default_value = "cluster-swap")]
     pub token_audience: String,
 
-    /// The ServiceAccount worker pods run as (`ns:name` or the full
-    /// `system:serviceaccount:ns:name`).
+    /// The ServiceAccounts worker pods run as: a comma-separated list of
+    /// `ns:name` (or the full `system:serviceaccount:ns:name`), a trailing
+    /// `*` matching a name prefix (`herdr:herdr-worker,herdr:herdr-pool-*`;
+    /// cluster_k8s_auth::WorkerAccounts).
     #[arg(long, env = "WORKER_SERVICE_ACCOUNT", default_value = DEFAULT_WORKER_SERVICE_ACCOUNT)]
     pub worker_service_account: String,
 
