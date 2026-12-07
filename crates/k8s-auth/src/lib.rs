@@ -134,6 +134,37 @@ pub fn service_account_username(sa: &str) -> String {
     }
 }
 
+/// The ServiceAccounts a worker token may belong to (`--worker-service-account`):
+/// a comma-separated list, each `ns:name` or the full username. A name
+/// ending in `*` admits every ServiceAccount of that namespace whose name
+/// starts with the rest (herdr's lane 2 pools: `herdr:herdr-pool-*`, one
+/// ServiceAccount per pool); the `*` covers at least one character and
+/// never a `:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerAccounts(Vec<String>);
+
+impl WorkerAccounts {
+    pub fn parse(list: &str) -> Self {
+        WorkerAccounts(
+            list.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(service_account_username)
+                .collect(),
+        )
+    }
+
+    /// Whether `username` (a `TokenReview`'s) is one of them.
+    pub fn matches(&self, username: &str) -> bool {
+        self.0.iter().any(|w| match w.strip_suffix('*') {
+            Some(prefix) => username
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains(':')),
+            None => w == username,
+        })
+    }
+}
+
 /// What a `TokenReview` said about a token (its `status`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Review {
@@ -217,7 +248,7 @@ impl fmt::Display for Refusal {
 
 /// The decision on a review: the pod it names, or why not. Pure, so the
 /// rules are unit-tested.
-pub fn decide(r: &Review, audience: &str, worker_username: &str) -> Result<String, Refusal> {
+pub fn decide(r: &Review, audience: &str, workers: &WorkerAccounts) -> Result<String, Refusal> {
     if !r.authenticated {
         return Err(Refusal::NotAuthenticated(r.error.clone()));
     }
@@ -226,7 +257,7 @@ pub fn decide(r: &Review, audience: &str, worker_username: &str) -> Result<Strin
     if !r.audiences.iter().any(|a| a == audience) {
         return Err(Refusal::WrongAudience);
     }
-    if r.username != worker_username {
+    if !workers.matches(&r.username) {
         return Err(Refusal::WrongServiceAccount(r.username.clone()));
     }
     let pod = r
@@ -271,7 +302,7 @@ type Verdict = Option<String>;
 struct PodAuth {
     reviewer: Arc<dyn Reviewer>,
     audience: String,
-    worker_username: String,
+    workers: WorkerAccounts,
     cache: Mutex<HashMap<[u8; 32], (Instant, Verdict)>>,
 }
 
@@ -315,7 +346,7 @@ impl Verifier {
             pods: Some(PodAuth {
                 reviewer,
                 audience: audience.to_owned(),
-                worker_username: service_account_username(worker_service_account),
+                workers: WorkerAccounts::parse(worker_service_account),
                 cache: Mutex::new(HashMap::new()),
             }),
             insecure: false,
@@ -359,7 +390,7 @@ impl Verifier {
             .review(token, &pods.audience)
             .await
             .map_err(AuthError::Unavailable)?;
-        let verdict = match decide(&review, &pods.audience, &pods.worker_username) {
+        let verdict = match decide(&review, &pods.audience, &pods.workers) {
             Ok(pod) => Some(pod),
             Err(why) => {
                 tracing::info!(reason = %why, "refused a bearer token");
@@ -476,26 +507,23 @@ mod tests {
     #[test]
     fn decide_accepts_only_a_pod_bound_worker_token_for_this_audience() {
         assert_eq!(
-            decide(&good(), AUD, DEFAULT_WORKER_SERVICE_ACCOUNT),
+            decide(&good(), AUD, &workers()),
             Ok("herdr-worker-0".into())
         );
 
         let mut r = good();
         r.authenticated = false;
         assert!(matches!(
-            decide(&r, AUD, DEFAULT_WORKER_SERVICE_ACCOUNT),
+            decide(&r, AUD, &workers()),
             Err(Refusal::NotAuthenticated(_))
         ));
 
         let mut r = good();
         r.audiences = vec!["github-broker".into()];
-        assert_eq!(
-            decide(&r, AUD, DEFAULT_WORKER_SERVICE_ACCOUNT),
-            Err(Refusal::WrongAudience)
-        );
+        assert_eq!(decide(&r, AUD, &workers()), Err(Refusal::WrongAudience));
         r.audiences.clear();
         assert_eq!(
-            decide(&r, AUD, DEFAULT_WORKER_SERVICE_ACCOUNT),
+            decide(&r, AUD, &workers()),
             Err(Refusal::WrongAudience),
             "an authenticator that ignores audiences is not trusted"
         );
@@ -503,23 +531,63 @@ mod tests {
         let mut r = good();
         r.username = "system:serviceaccount:herdr:cluster-swap-controller".into();
         assert!(matches!(
-            decide(&r, AUD, DEFAULT_WORKER_SERVICE_ACCOUNT),
+            decide(&r, AUD, &workers()),
             Err(Refusal::WrongServiceAccount(_))
         ));
 
         let mut r = good();
         r.extra.clear();
         assert_eq!(
-            decide(&r, AUD, DEFAULT_WORKER_SERVICE_ACCOUNT),
+            decide(&r, AUD, &workers()),
             Err(Refusal::NoPod),
             "a token not bound to a pod (a TokenRequest without a pod) is refused"
         );
         r.extra
             .insert(POD_NAME_EXTRA.into(), vec!["Bad_Name".into()]);
-        assert_eq!(
-            decide(&r, AUD, DEFAULT_WORKER_SERVICE_ACCOUNT),
-            Err(Refusal::NoPod)
+        assert_eq!(decide(&r, AUD, &workers()), Err(Refusal::NoPod));
+    }
+
+    fn workers() -> WorkerAccounts {
+        WorkerAccounts::parse(DEFAULT_WORKER_SERVICE_ACCOUNT)
+    }
+
+    #[test]
+    fn worker_accounts_list_and_prefix() {
+        let w = WorkerAccounts::parse(" herdr:herdr-worker , herdr:herdr-pool-* ,,");
+        for ok in [
+            "system:serviceaccount:herdr:herdr-worker",
+            "system:serviceaccount:herdr:herdr-pool-agent-review",
+            "system:serviceaccount:herdr:herdr-pool-a",
+        ] {
+            assert!(w.matches(ok), "{ok}");
+        }
+        for no in [
+            "system:serviceaccount:herdr:herdr-pool-",
+            "system:serviceaccount:herdr:herdr-pool-a:x",
+            "system:serviceaccount:other:herdr-pool-a",
+            "system:serviceaccount:herdr:herdr-worker-x",
+            "system:serviceaccount:herdr:herdr-runner-a",
+            "system:serviceaccount:herdr:herdr-",
+            "",
+        ] {
+            assert!(!w.matches(no), "{no}");
+        }
+        assert!(
+            !WorkerAccounts::parse("").matches(""),
+            "an empty list admits nobody"
         );
+        assert_eq!(
+            WorkerAccounts::parse(DEFAULT_WORKER_SERVICE_ACCOUNT),
+            workers()
+        );
+
+        let mut r = good();
+        r.username = "system:serviceaccount:herdr:herdr-pool-review".into();
+        assert!(matches!(
+            decide(&r, AUD, &workers()),
+            Err(Refusal::WrongServiceAccount(_))
+        ));
+        assert_eq!(decide(&r, AUD, &w), Ok("herdr-worker-0".into()));
     }
 
     #[test]

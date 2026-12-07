@@ -172,6 +172,18 @@ pub fn pod_owner(p: &Pod, label: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The owner the pod is leased for: `pool.<pool>` for a lane 2 pool's pod
+/// (its `pool_label`, when that is set and not empty), else [`pod_owner`].
+/// A pool pod never counts as a person's, whatever owner label it carries.
+pub fn lease_owner(p: &Pod, owner_label: &str, pool_label: &str) -> Option<String> {
+    if !pool_label.is_empty()
+        && let Some(pool) = pod_owner(p, pool_label)
+    {
+        return Some(format!("{}{pool}", keys::POOL_OWNER_PREFIX));
+    }
+    pod_owner(p, owner_label)
+}
+
 fn apply_pod(shared: &Shared, p: &Pod) {
     let name = p.name_any();
     let mut st = shared.lock();
@@ -186,7 +198,7 @@ fn apply_pod(shared: &Shared, p: &Pod) {
         .filter(|s| !s.is_empty())
         .cloned();
     let healthy = ann.get(keys::ACCOUNT_HEALTHY).cloned().unwrap_or_default();
-    let owner = pod_owner(p, &shared.cfg.pod_owner_label);
+    let owner = lease_owner(p, &shared.cfg.pod_owner_label, &shared.cfg.pod_pool_label);
     st.watched_pods.insert(name.clone());
     st.leases.register_owned_pod(&name, owner.as_deref());
     if let Some(slot) = &slot {
@@ -341,6 +353,41 @@ mod tests {
                 .collect(),
         );
         assert_eq!(pod_owner(&p, keys::POD_OWNER_LABEL), None);
+    }
+
+    #[test]
+    fn a_pool_pod_is_leased_as_its_pool() {
+        let pod = |labels: &[(&str, &str)]| {
+            let mut p = Pod::default();
+            p.metadata.labels = Some(
+                labels
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            );
+            p
+        };
+        let (o, l) = (keys::POD_OWNER_LABEL, keys::POD_POOL_LABEL);
+        assert_eq!(
+            lease_owner(&pod(&[(l, "agent-review")]), o, l).as_deref(),
+            Some("pool.agent-review")
+        );
+        // never a person's, whatever owner label it carries
+        assert_eq!(
+            lease_owner(&pod(&[(l, "review"), (o, "alice")]), o, l).as_deref(),
+            Some("pool.review")
+        );
+        assert_eq!(
+            lease_owner(&pod(&[(o, "alice")]), o, l).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            lease_owner(&pod(&[(l, " "), (o, "bob")]), o, l).as_deref(),
+            Some("bob")
+        );
+        assert_eq!(lease_owner(&pod(&[]), o, l), None);
+        // pools not told apart: the pool label is ignored
+        assert_eq!(lease_owner(&pod(&[(l, "review")]), o, ""), None);
     }
 
     #[test]

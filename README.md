@@ -71,6 +71,15 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
   rotation, and the move back off a fallback. An owner whose accounts are all
   cooling, full or unhealthy waits (its pod's `account-healthy` turns
   `"false"`) rather than borrowing anyone else's.
+- **Lane 2 pools** (herdr-deploy `add-pool.sh`): a pod with the label
+  `herdr.dev/pool: <pool>` (`POD_POOL_LABEL`) is owned by `pool.<pool>`,
+  whatever owner label it carries; people's slugs have no `.`, so a pool
+  and a person can never share an owner. Label the seats meant for that pool
+  `cluster-swap.dev/owner-slug: pool.<pool>`: they go to its pods only, and
+  its pods get nothing else. Pool pods run as their pool's own
+  ServiceAccount, so `WORKER_SERVICE_ACCOUNT` takes a comma-separated list
+  with a trailing `*` for a name prefix:
+  `herdr:herdr-worker,herdr:herdr-pool-*`.
 - Pods without an owner share the accounts without an owner, as before.
   `CSWAP_REQUIRE_OWNER=true` leases nothing to unowned pods (and withdraws
   what they hold).

@@ -1175,6 +1175,53 @@ mod tests {
     }
 
     #[test]
+    fn a_pools_seats_go_to_its_pods_only_and_its_pods_get_nothing_else() {
+        // k8s_store::lease_owner: a lane 2 pool's pod is owner "pool.<pool>".
+        let mut m = mgr(
+            vec![
+                owned("lab1", "pool.review", 1, false, 1),
+                owned("lab2", "pool.review", 2, false, 1),
+                owned("a1", "alice", 1, false, 4),
+                acct("s1", 1, false, 4),
+            ],
+            &[],
+        );
+        m.register_owned_pod("review-0", Some("pool.review"));
+        m.register_owned_pod("review-1", Some("pool.review"));
+        m.register_owned_pod("review-2", Some("pool.review"));
+        m.register_owned_pod("other-0", Some("pool.other"));
+        m.register_owned_pod("pa1", Some("alice"));
+        m.register_owned_pod("pu1", None);
+        m.reconcile(t0());
+        let mut pool: Vec<String> = ["review-0", "review-1"]
+            .iter()
+            .filter_map(|p| slot_of(&m, p))
+            .collect();
+        pool.sort();
+        assert_eq!(pool, vec!["lab1", "lab2"]);
+        assert_eq!(
+            slot_of(&m, "review-2"),
+            None,
+            "the pool's seats are full: it waits"
+        );
+        assert_eq!(slot_of(&m, "other-0"), None, "another pool has no seats");
+        assert_eq!(slot_of(&m, "pa1").as_deref(), Some("a1"));
+        assert_eq!(
+            slot_of(&m, "pu1").as_deref(),
+            Some("s1"),
+            "never a pool seat"
+        );
+        assert_eq!(
+            m.use_slot("pu1", "lab1", t0()),
+            Err(LeaseError::UnknownSlot("lab1".into()))
+        );
+        assert_eq!(
+            m.use_slot("review-2", "s1", t0()),
+            Err(LeaseError::UnknownSlot("s1".into()))
+        );
+    }
+
+    #[test]
     fn another_owners_pod_never_gets_them() {
         let mut m = owners_mgr();
         m.register_owned_pod("pc1", Some("carol"));

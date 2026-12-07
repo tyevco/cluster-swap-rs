@@ -10,6 +10,11 @@ pub const ACCOUNT_OWNER_LABEL: &str = "cluster-swap.dev/owner-slug";
 /// Default label on a worker pod naming its owner slug (the controller's
 /// `--pod-owner-label`).
 pub const POD_OWNER_LABEL: &str = "herdr.dev/owner-slug";
+/// Pod label: the lane 2 pool the pod belongs to; its owner is then
+/// `pool.<pool>` (`POOL_OWNER_PREFIX`).
+pub const POD_POOL_LABEL: &str = "herdr.dev/pool";
+/// A pool's owner slug: this, then the pool name. People's slugs have no `.`.
+pub const POOL_OWNER_PREFIX: &str = "pool.";
 
 /// Secret annotations (set by people, except `COOLDOWN_UNTIL` and
 /// `LAST_ERROR`, which the controller writes).
