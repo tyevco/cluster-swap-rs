@@ -153,6 +153,53 @@ impl Want {
     }
 }
 
+/// Several GitHub Apps, for owners one App can't be installed on (an
+/// enterprise-owned App can't go on a personal account). A token comes from
+/// the first App, in order, installed on the owner with the repository; a
+/// request naming no owner goes to the first (its `default_owner`).
+pub struct Apps(Vec<App>);
+
+impl Apps {
+    /// `apps` in order of preference; never empty.
+    pub fn new(apps: Vec<App>) -> anyhow::Result<Self> {
+        anyhow::ensure!(!apps.is_empty(), "at least one GitHub App");
+        Ok(Self(apps))
+    }
+
+    pub async fn token(&self, want: &Want) -> Result<Token, BrokerError> {
+        if want.owner.is_none() {
+            return self.0[0].token(want).await;
+        }
+        let mut first = None;
+        for app in &self.0 {
+            match app.token(want).await {
+                Ok(t) => return Ok(t),
+                // Not this App's: the next may have it.
+                Err(
+                    e @ (BrokerError::NotInstalled(_)
+                    | BrokerError::NoInstallations
+                    | BrokerError::RepoNotAccessible(..)),
+                ) => {
+                    first.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(first.expect("Apps is never empty"))
+    }
+
+    /// The first App's bot: the identity commits are made as.
+    pub async fn identity(&self) -> Result<Identity, BrokerError> {
+        self.0[0].identity().await
+    }
+}
+
+impl From<App> for Apps {
+    fn from(app: App) -> Self {
+        Self(vec![app])
+    }
+}
+
 pub struct App {
     id: u64,
     key: EncodingKey,

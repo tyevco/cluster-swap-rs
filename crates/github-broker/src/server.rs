@@ -22,10 +22,10 @@ use axum::{Extension, Json, Router};
 use cluster_k8s_auth::{AuthError, Caller, Verifier};
 use serde::Deserialize;
 
-use crate::github::{App, BrokerError, Identity, Token, Want};
+use crate::github::{Apps, BrokerError, Identity, Token, Want};
 
 pub struct AppState {
-    pub app: App,
+    pub app: Apps,
     pub auth: Verifier,
 }
 

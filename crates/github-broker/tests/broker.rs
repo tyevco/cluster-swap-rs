@@ -42,6 +42,15 @@ fn check_jwt(h: &HeaderMap) -> Result<(), StatusCode> {
 }
 
 async fn fake_github() -> (String, Arc<Fake>) {
+    fake_github_with(json!([
+        {"id": 1, "account": {"login": "GKS-Tools"}, "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}},
+        {"id": 2, "account": {"login": "tyevco"}}
+    ]))
+    .await
+}
+
+/// A fake GitHub whose App is installed on `installations`.
+async fn fake_github_with(installations: Value) -> (String, Arc<Fake>) {
     let fake = Arc::new(Fake {
         minted: AtomicU32::new(0),
         listed: AtomicU32::new(0),
@@ -70,14 +79,9 @@ async fn fake_github() -> (String, Arc<Fake>) {
         )
         .route(
             "/app/installations",
-            get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
+            get(move |State(f): State<Arc<Fake>>, h: HeaderMap| async move {
                 f.listed.fetch_add(1, Ordering::SeqCst);
-                check_jwt(&h).map(|_| {
-                    Json(json!([
-                        {"id": 1, "account": {"login": "GKS-Tools"}, "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}},
-                        {"id": 2, "account": {"login": "tyevco"}}
-                    ]))
-                })
+                check_jwt(&h).map(|_| Json(installations))
             }),
         )
         .route(
@@ -129,7 +133,10 @@ async fn broker_k8s(api: &str) -> String {
 
 async fn broker_with(api: &str, default_owner: Option<&str>, auth: Verifier) -> String {
     let app = App::new(APP_ID, KEY, api, default_owner.map(str::to_owned)).unwrap();
-    let state = Arc::new(AppState { app, auth });
+    let state = Arc::new(AppState {
+        app: app.into(),
+        auth,
+    });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, router(state)).await.unwrap() });
@@ -376,4 +383,57 @@ async fn tokens_ask_only_for_permissions_the_installation_has() {
         bodies.last().unwrap()["permissions"],
         json!({"contents": "write", "pull_requests": "write", "metadata": "read"})
     );
+}
+
+/// A second App (an enterprise App can't be installed on a personal
+/// account): the token comes from whichever App is installed on the owner,
+/// the first one first; a request with no owner goes to the first.
+#[tokio::test]
+async fn a_second_app_serves_owners_the_first_isnt_installed_on() {
+    let (org_api, org) =
+        fake_github_with(json!([{"id": 1, "account": {"login": "GKS-Tools"}}])).await;
+    let (me_api, me) = fake_github_with(json!([{"id": 7, "account": {"login": "tycoff"}}])).await;
+    let apps = cluster_github_broker::github::Apps::new(vec![
+        App::new(APP_ID, KEY, &org_api, Some("GKS-Tools".into())).unwrap(),
+        App::new(APP_ID, KEY, &me_api, None).unwrap(),
+    ])
+    .unwrap();
+    let state = Arc::new(AppState {
+        app: apps,
+        auth: Verifier::shared(BROKER_TOKEN.into()),
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, router(state)).await.unwrap() });
+
+    let (code, body) = fetch(&format!(
+        "{url}/v1/github/token?repo=tycoff/cluster-swap-rs"
+    ))
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body["token"].as_str().unwrap().starts_with("ghs_7_"),
+        "{body}"
+    );
+    assert_eq!(me.minted.load(Ordering::SeqCst), 1);
+
+    let (code, body) = fetch(&format!("{url}/v1/github/token?owner=GKS-Tools")).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body["token"].as_str().unwrap().starts_with("ghs_1_"),
+        "{body}"
+    );
+    // No owner: the first App's default owner.
+    let (code, body) = fetch(&format!("{url}/v1/github/token")).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body["token"].as_str().unwrap().starts_with("ghs_1_"),
+        "{body}"
+    );
+    // The same installation's token, cached: one mint.
+    assert_eq!(org.minted.load(Ordering::SeqCst), 1);
+
+    // Neither App is installed there: not found.
+    let (code, _) = fetch(&format!("{url}/v1/github/token?owner=someone-else")).await;
+    assert_eq!(code, 404);
 }
