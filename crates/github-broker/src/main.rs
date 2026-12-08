@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use cluster_github_broker::github::{App, default_permissions};
+use cluster_github_broker::github::{App, Apps, default_permissions};
 use cluster_github_broker::server::{AppState, router};
 use cluster_github_broker::shutdown;
 use cluster_k8s_auth::{AuthMode, DEFAULT_WORKER_SERVICE_ACCOUNT, KubeReviewer, Verifier};
@@ -35,6 +35,11 @@ struct Config {
     /// The App's private key (PEM), as downloaded from its settings page.
     #[arg(long, env = "GITHUB_APP_PRIVATE_KEY_FILE")]
     private_key_file: PathBuf,
+    /// More GitHub Apps, tried in order after the first for an owner it isn't
+    /// installed on (an enterprise App can't go on a personal account):
+    /// `<app id>=<private key file>`, comma-separated.
+    #[arg(long, env = "GITHUB_EXTRA_APPS", value_delimiter = ',')]
+    extra_apps: Vec<String>,
     /// The account or org used when a pod doesn't name one.
     #[arg(long, env = "GITHUB_DEFAULT_OWNER")]
     default_owner: Option<String>,
@@ -64,9 +69,31 @@ async fn main() -> anyhow::Result<()> {
         Some(p) => serde_json::from_str(p).context("GITHUB_TOKEN_PERMISSIONS is not JSON")?,
         None => default_permissions(),
     };
-    let app = App::new(cfg.app_id, &pem, &cfg.api, cfg.default_owner.clone())?
-        .with_permissions(permissions)
-        .context("GITHUB_TOKEN_PERMISSIONS")?;
+    let mut apps = vec![
+        App::new(cfg.app_id, &pem, &cfg.api, cfg.default_owner.clone())?
+            .with_permissions(permissions.clone())
+            .context("GITHUB_TOKEN_PERMISSIONS")?,
+    ];
+    let mut extra_ids = Vec::new();
+    for spec in cfg
+        .extra_apps
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let (id, file) = spec
+            .split_once('=')
+            .with_context(|| format!("GITHUB_EXTRA_APPS: {spec:?} is not <app id>=<key file>"))?;
+        let id: u64 = id
+            .trim()
+            .parse()
+            .with_context(|| format!("GITHUB_EXTRA_APPS: app id {id:?}"))?;
+        let pem = std::fs::read(file.trim())
+            .with_context(|| format!("GITHUB_EXTRA_APPS: key of app {id}"))?;
+        apps.push(App::new(id, &pem, &cfg.api, None)?.with_permissions(permissions.clone())?);
+        extra_ids.push(id);
+    }
+    let app = Apps::new(apps)?;
     let operator = cfg.token.clone().filter(|t| !t.is_empty());
     let auth = match cfg.auth_mode {
         AuthMode::K8s => {
@@ -90,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         addr = %cfg.listen,
         app_id = cfg.app_id,
+        extra_app_ids = ?extra_ids,
         default_owner = ?cfg.default_owner,
         auth = %cfg.auth_mode,
         audience = cfg.token_audience,
