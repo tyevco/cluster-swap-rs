@@ -33,6 +33,7 @@
 //!   to an account of the same kind (primary or fallback) that is not, so
 //!   they rarely reach a limit at all. It stays usable: a near account beats
 //!   no account. Readings come from the usage poller ([`crate::usage`]).
+//!   Among equally loaded accounts, the less used one goes first.
 //!
 //! Every mutation returns the pods whose assignment changed, which the caller
 //! turns into annotation patches and SSE pushes.
@@ -154,6 +155,15 @@ impl LeaseManager {
         self.usage.get(uuid).copied()
     }
 
+    /// How used an account is, for ordering equally loaded ones: the higher
+    /// of its two windows, percent (0 when never read).
+    fn used(&self, uuid: &str) -> u8 {
+        self.usage
+            .get(uuid)
+            .map(|u| u.five_hour.unwrap_or(0).max(u.seven_day.unwrap_or(0)))
+            .unwrap_or(0)
+    }
+
     /// At or over a near-limit threshold by its last reading.
     pub fn near(&self, uuid: &str) -> bool {
         let Some(u) = self.usage.get(uuid) else {
@@ -269,6 +279,7 @@ impl LeaseManager {
                 (
                     self.near(&a.account_uuid),
                     self.load(&a.account_uuid),
+                    self.used(&a.account_uuid),
                     a.priority,
                     a.slot_name.clone(),
                 )
@@ -959,6 +970,35 @@ mod tests {
         assert!(
             slot_of(&m, "p3").is_some_and(|s| s != "fb"),
             "a near primary before the fallback"
+        );
+    }
+
+    #[test]
+    fn equally_loaded_accounts_go_less_used_first() {
+        let mut m = mgr(
+            vec![acct("a", 10, false, 4), acct("b", 20, false, 4)],
+            &["p1"],
+        );
+        m.set_near_limits(90, 95);
+        m.set_usage(
+            "uuid-a",
+            Usage {
+                five_hour: Some(30),
+                seven_day: Some(88),
+            },
+        );
+        m.set_usage(
+            "uuid-b",
+            Usage {
+                five_hour: Some(0),
+                seven_day: Some(17),
+            },
+        );
+        m.reconcile(t0());
+        assert_eq!(
+            slot_of(&m, "p1").as_deref(),
+            Some("b"),
+            "priority yields to usage"
         );
     }
 

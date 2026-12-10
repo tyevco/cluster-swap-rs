@@ -22,7 +22,12 @@ pub async fn run_poller(shared: Arc<Shared>) {
         tracing::info!("usage polling off (USAGE_POLL_SECS=0): no proactive moves");
         return;
     }
-    let mut every = tokio::time::interval(std::time::Duration::from_secs(secs));
+    // The first pass once the account Secrets are in (a minute after start),
+    // not at once: at start no account is known yet, and nothing would be
+    // read for a whole interval.
+    let period = std::time::Duration::from_secs(secs);
+    let first = tokio::time::Instant::now() + period.min(std::time::Duration::from_secs(60));
+    let mut every = tokio::time::interval_at(first, period);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
