@@ -36,6 +36,14 @@ pub struct AccountStatus {
     /// only to that owner's pods. Shown in the operator's view only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Usage of the 5-hour and weekly windows, percent, as last read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seven_day_pct: Option<u8>,
+    /// At or over a near-limit threshold: picked last, pods moved off it.
+    #[serde(default)]
+    pub near_limit: bool,
 }
 
 /// A pod's current assignment.
@@ -184,6 +192,12 @@ mod tests {
                 available: true,
                 last_error: None,
                 owner: None,
+
+                five_hour_pct: None,
+
+                seven_day_pct: None,
+
+                near_limit: false,
             }],
             leases: vec![],
             unassigned_pods: vec!["p".into()],

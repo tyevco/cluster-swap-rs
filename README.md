@@ -49,6 +49,15 @@ Running a separate `claude-swap` in each pod breaks down in three ways:
   pod has already left has no effect.
 - A cooldown lasts at most `MAX_COOLDOWN_SECS` (5 hours), whatever reset
   time the report names.
+- **Proactive:** every `USAGE_POLL_SECS` (5 minutes) the controller reads each
+  healthy account's 5-hour and weekly usage. An account at or over
+  `NEAR_LIMIT_FIVE_HOUR_PCT` (90) or `NEAR_LIMIT_SEVEN_DAY_PCT` (95) is **near
+  its limit**: it is picked last, and unpinned pods on it move to an account
+  of the same kind that is not, so they rarely hit a limit at all. It stays
+  usable when nothing better is free, and pods never move onto a fallback for
+  it. `status` shows each account's `five_hour_pct`, `seven_day_pct` and
+  `near_limit`. A pod moves on its next request (its agent writes the new
+  login); the rate-limit report above still covers what the poll misses.
 - A worker pod's reports are rate-limited: at least 5 minutes apart and at
   most 3 an hour. A report past the limit only moves that pod and cools
   nothing. A pod may also move itself (`next`, `use`, or an over-limit
@@ -227,6 +236,9 @@ refreshes it, and a local Claude Code refresh would spend the same token.
 | `REFRESH_AHEAD_SECS` | `1800` | |
 | `TICK_SECS` | `30` | reconcile / refresh check |
 | `MAX_COOLDOWN_SECS` | `18000` | longest cooldown a report can set |
+| `USAGE_POLL_SECS` | `300` | how often each account's usage is read (`0`: off, no proactive moves) |
+| `NEAR_LIMIT_FIVE_HOUR_PCT` | `90` | 5-hour usage at which an account is near its limit (`0`: ignore) |
+| `NEAR_LIMIT_SEVEN_DAY_PCT` | `95` | weekly usage at which an account is near its limit (`0`: ignore) |
 | `RATE_LIMIT_REPORT_INTERVAL_SECS` | `300` | a pod's reports at least this far apart |
 | `RATE_LIMIT_REPORTS_PER_HOUR` | `3` | a pod's cooling reports per hour |
 | `POD_MOVES_PER_HOUR` | `12` | moves a pod may ask for itself per hour |

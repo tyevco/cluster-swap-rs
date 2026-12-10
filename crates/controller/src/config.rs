@@ -116,6 +116,20 @@ pub struct Config {
     #[arg(long, env = "TICK_SECS", default_value_t = 30)]
     pub tick_secs: u64,
 
+    /// How often every account's usage is read (0: never, so no proactive
+    /// moves). One read per account per pass, one account at a time.
+    #[arg(long, env = "USAGE_POLL_SECS", default_value_t = 300)]
+    pub usage_poll_secs: u64,
+
+    /// An account at or over this percent of its 5-hour window is near its
+    /// limit: picked last, pods moved off it (0: ignore this window).
+    #[arg(long, env = "NEAR_LIMIT_FIVE_HOUR_PCT", default_value_t = 90)]
+    pub near_limit_five_hour_pct: u8,
+
+    /// The same for the weekly window.
+    #[arg(long, env = "NEAR_LIMIT_SEVEN_DAY_PCT", default_value_t = 95)]
+    pub near_limit_seven_day_pct: u8,
+
     /// Wait after a transient refresh failure before trying that account again.
     #[arg(long, env = "REFRESH_RETRY_SECS", default_value_t = 60)]
     pub refresh_retry_secs: i64,

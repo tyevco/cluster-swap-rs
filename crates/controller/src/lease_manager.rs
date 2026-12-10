@@ -27,6 +27,13 @@
 //!   spread, rotation) runs inside the pod's owner's accounts: an owner whose
 //!   accounts are all exhausted waits rather than borrowing another's.
 //!
+//! - **Near the limit** (proactive): an account whose last usage reading is
+//!   at or over a threshold (5-hour or weekly, [`LeaseManager::set_near_limits`])
+//!   is picked last, and [`LeaseManager::reconcile`] moves unpinned pods off it
+//!   to an account of the same kind (primary or fallback) that is not, so
+//!   they rarely reach a limit at all. It stays usable: a near account beats
+//!   no account. Readings come from the usage poller ([`crate::usage`]).
+//!
 //! Every mutation returns the pods whose assignment changed, which the caller
 //! turns into annotation patches and SSE pushes.
 
@@ -113,11 +120,47 @@ pub struct LeaseManager {
     /// by Secret name. Kept so the account comes back when the winner goes,
     /// and so a duplicate with a different owner is seen as a conflict.
     shadowed: BTreeMap<String, Account>,
+    /// Last usage reading per account uuid.
+    usage: BTreeMap<String, Usage>,
+    /// Near-limit thresholds, percent (5-hour, weekly); 0 turns one off.
+    near_limits: (u8, u8),
+}
+
+/// An account's usage, percent of each window, as last read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub five_hour: Option<u8>,
+    pub seven_day: Option<u8>,
 }
 
 impl LeaseManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Near-limit thresholds in percent, 5-hour and weekly (0 turns one off).
+    pub fn set_near_limits(&mut self, five_hour: u8, seven_day: u8) {
+        self.near_limits = (five_hour, seven_day);
+    }
+
+    /// Record an account's usage reading. Returns whether it is now near its
+    /// limit.
+    pub fn set_usage(&mut self, uuid: &str, usage: Usage) -> bool {
+        self.usage.insert(uuid.to_owned(), usage);
+        self.near(uuid)
+    }
+
+    pub fn usage_of(&self, uuid: &str) -> Option<Usage> {
+        self.usage.get(uuid).copied()
+    }
+
+    /// At or over a near-limit threshold by its last reading.
+    pub fn near(&self, uuid: &str) -> bool {
+        let Some(u) = self.usage.get(uuid) else {
+            return false;
+        };
+        let over = |pct: Option<u8>, limit: u8| limit > 0 && pct.is_some_and(|p| p >= limit);
+        over(u.five_hour, self.near_limits.0) || over(u.seven_day, self.near_limits.1)
     }
 
     /// Refuse every lease to pods without an owner (`CSWAP_REQUIRE_OWNER`).
@@ -222,7 +265,14 @@ impl LeaseManager {
             .filter(|a| {
                 a.is_fallback == fallback && self.eligible(pod, a) && self.available(a, now)
             })
-            .min_by_key(|a| (self.load(&a.account_uuid), a.priority, a.slot_name.clone()))
+            .min_by_key(|a| {
+                (
+                    self.near(&a.account_uuid),
+                    self.load(&a.account_uuid),
+                    a.priority,
+                    a.slot_name.clone(),
+                )
+            })
             .map(|a| a.account_uuid.clone())
     }
 
@@ -492,6 +542,24 @@ impl LeaseManager {
             }
         }
 
+        // 4. Move unpinned pods off accounts near their limit, to one of the
+        //    same kind that is not (never onto a fallback for this).
+        for pod in &pods {
+            let Some(lease) = self.leases.get(pod) else {
+                continue;
+            };
+            if lease.pinned || !self.near(&lease.account_uuid) {
+                continue;
+            }
+            let fallback = self.lease_of(pod).is_some_and(|a| a.is_fallback);
+            if let Some(uuid) = self.best(pod, fallback, now)
+                && !self.near(&uuid)
+                && let Some(c) = self.set_lease(pod, Some(uuid), false, now)
+            {
+                changes.push(c);
+            }
+        }
+
         dedupe_last(changes)
     }
 
@@ -657,6 +725,9 @@ impl LeaseManager {
                     None => a.last_error.clone(),
                 },
                 owner: a.owner.clone(),
+                five_hour_pct: self.usage_of(&a.account_uuid).and_then(|u| u.five_hour),
+                seven_day_pct: self.usage_of(&a.account_uuid).and_then(|u| u.seven_day),
+                near_limit: self.near(&a.account_uuid),
             })
             .collect();
         let leases: Vec<PodLease> = self
@@ -842,6 +913,90 @@ mod tests {
         assert_eq!(m.pods_on("uuid-b").len(), 2);
         // Stable: a second reconcile changes nothing.
         assert!(m.reconcile(t0()).is_empty());
+    }
+
+    #[test]
+    fn near_limit_accounts_are_picked_last_and_left() {
+        let mut m = mgr(
+            vec![
+                acct("a", 10, false, 4),
+                acct("b", 20, false, 4),
+                acct("fb", 10, true, 4),
+            ],
+            &["p1"],
+        );
+        m.set_near_limits(90, 95);
+        m.reconcile(t0());
+        assert_eq!(slot_of(&m, "p1").as_deref(), Some("a"));
+        // a's week runs out: p1 moves to b, before it hits the limit.
+        let five = |p| Usage {
+            five_hour: Some(p),
+            seven_day: Some(10),
+        };
+        assert!(m.set_usage(
+            "uuid-a",
+            Usage {
+                five_hour: Some(5),
+                seven_day: Some(96)
+            }
+        ));
+        let changes = m.reconcile(t0());
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(slot_of(&m, "p1").as_deref(), Some("b"));
+        assert_eq!(m.status(t0()).accounts[0].seven_day_pct, Some(96));
+        assert!(m.status(t0()).accounts[0].near_limit);
+        // A new pod goes to b too, a being near.
+        m.register_pod("p2");
+        m.reconcile(t0());
+        assert_eq!(slot_of(&m, "p2").as_deref(), Some("b"));
+        // Both primaries near: nobody moves onto the fallback for it, and a
+        // near account still beats none.
+        m.set_usage("uuid-b", five(91));
+        assert!(m.reconcile(t0()).is_empty());
+        assert_eq!(slot_of(&m, "p1").as_deref(), Some("b"));
+        m.register_pod("p3");
+        m.reconcile(t0());
+        assert!(
+            slot_of(&m, "p3").is_some_and(|s| s != "fb"),
+            "a near primary before the fallback"
+        );
+    }
+
+    #[test]
+    fn near_limit_leaves_pins_and_can_be_off() {
+        let mut m = mgr(
+            vec![acct("a", 10, false, 4), acct("b", 20, false, 4)],
+            &["p1"],
+        );
+        m.set_near_limits(90, 95);
+        m.use_slot("p1", "a", t0()).unwrap();
+        m.set_usage(
+            "uuid-a",
+            Usage {
+                five_hour: Some(99),
+                seven_day: None,
+            },
+        );
+        assert!(
+            m.reconcile(t0()).is_empty(),
+            "a pin stays until its account is unusable"
+        );
+        // Thresholds off: no reading makes an account near.
+        let mut m = mgr(
+            vec![acct("a", 10, false, 4), acct("b", 20, false, 4)],
+            &["p1"],
+        );
+        m.set_near_limits(0, 0);
+        m.reconcile(t0());
+        assert!(!m.set_usage(
+            "uuid-a",
+            Usage {
+                five_hour: Some(100),
+                seven_day: Some(100)
+            }
+        ));
+        assert!(m.reconcile(t0()).is_empty());
+        assert_eq!(slot_of(&m, "p1").as_deref(), Some("a"));
     }
 
     #[test]

@@ -266,6 +266,12 @@ mod tests {
             available: true,
             last_error: None,
             owner: None,
+
+            five_hour_pct: None,
+
+            seven_day_pct: None,
+
+            near_limit: false,
         };
         let s = ClusterStatus {
             generated_at: t,
