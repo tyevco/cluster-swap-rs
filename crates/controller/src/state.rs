@@ -186,6 +186,9 @@ impl Shared {
         let (wake, _) = broadcast::channel(256);
         let mut state = State::default();
         state.leases.set_require_owner(cfg.require_owner);
+        state
+            .leases
+            .set_near_limits(cfg.near_limit_five_hour_pct, cfg.near_limit_seven_day_pct);
         Arc::new(Shared {
             cfg,
             auth,

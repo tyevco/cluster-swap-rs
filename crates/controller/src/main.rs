@@ -67,6 +67,7 @@ async fn main() -> Result<()> {
     ));
     tokio::spawn(k8s_store::watch_pods(shared.clone(), client, ready_rx));
     tokio::spawn(refresher::run_ticker(shared.clone()));
+    tokio::spawn(cluster_swap_controller::usage::run_poller(shared.clone()));
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await

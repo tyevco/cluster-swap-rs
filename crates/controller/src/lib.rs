@@ -5,6 +5,7 @@
 //! - [`state`]: shared state and the publish path (SSE wake-ups, annotations).
 //! - [`k8s_store`]: Secret and pod watchers.
 //! - [`refresher`]: the refresh tick and token adoption.
+//! - [`usage`]: the usage poller behind the near-limit rule.
 //! - [`server`]: the HTTP + SSE API.
 //! - [`shutdown`]: SIGTERM / Ctrl-C and a bounded drain.
 
@@ -15,3 +16,4 @@ pub mod refresher;
 pub mod server;
 pub mod shutdown;
 pub mod state;
+pub mod usage;
